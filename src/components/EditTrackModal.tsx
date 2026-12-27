@@ -163,7 +163,7 @@ export const EditTrackModal: React.FC<EditTrackModalProps> = ({
             <input
               ref={replaceInputRef}
               type="file"
-              accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.opus"
+              accept="audio/*,video/*,.aif,.aiff,.aifc,.ape,.wv,.wma,.ac3,.dts,.amr,.awb,.caf,.au,.snd,.mid,.midi,.mka,.mkv,.mp2,.mpga,.ra,.ram,.voc,.3gp,.3g2,.mov,.avi,.wmv,.m4v,.mpeg,.mpg,.flv"
               onChange={handleReplaceFile}
               className="hidden"
             />

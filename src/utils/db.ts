@@ -209,6 +209,13 @@ export async function deleteSampleTracksOnly(): Promise<number> {
 const USER_ONLY_SORT_VERSION = 1;
 const CUSTOM_FOLDER_RESET_VERSION = 1;
 
+function isAppleDoubleMetadataTrack(track: SoundTrack): boolean {
+  const filePath = (track.fileName || track.name).replace(/\\/g, '/');
+  const parts = filePath.split('/');
+  const baseName = parts[parts.length - 1] ?? '';
+  return parts.includes('__MACOSX') || baseName.startsWith('._') || baseName === '.DS_Store';
+}
+
 export async function initializeTracks(): Promise<SoundTrack[]> {
   const db = await openDB();
   const metaTx = db.transaction(STORE_META, 'readonly');
@@ -259,8 +266,21 @@ export async function initializeTracks(): Promise<SoundTrack[]> {
     await txDone(tx);
   }
 
-  // Never automatically delete user files on load; use Duplicate Manager for safe review.
-  return getAllTracks();
+  const tracks = await getAllTracks();
+  const macMetadataTracks = tracks.filter(isAppleDoubleMetadataTrack);
+  if (macMetadataTracks.length === 0) return tracks;
+
+  // AppleDouble sidecars are macOS metadata, not audio files, and were occasionally
+  // imported because they inherit the original track's .mp3 filename extension.
+  const cleanupTx = db.transaction([STORE_TRACKS, STORE_BLOBS], 'readwrite');
+  const trackStore = cleanupTx.objectStore(STORE_TRACKS);
+  const blobStore = cleanupTx.objectStore(STORE_BLOBS);
+  for (const track of macMetadataTracks) {
+    trackStore.delete(track.id);
+    blobStore.delete(track.id);
+  }
+  await txDone(cleanupTx);
+  return tracks.filter((track) => !isAppleDoubleMetadataTrack(track));
 }
 
 export async function reclassifyTracksInDb(): Promise<{ tracks: SoundTrack[]; updatedCount: number }> {

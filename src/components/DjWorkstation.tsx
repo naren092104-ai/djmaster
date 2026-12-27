@@ -48,6 +48,7 @@ import {
   setDraggedTrackId,
   TRACK_DRAG_MIME,
 } from '../utils/dragDrop';
+import { isSupportedAudioFile } from '../utils/audioImporter';
 import { DjRotaryKnob } from './DjRotaryKnob';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -116,14 +117,13 @@ interface DjWorkstationProps {
   onNotify: (msg: string) => void;
 }
 
-const AUDIO_EXT_RE = /\.(mp3|wav|ogg|m4a|flac|aac|webm|opus)$/i;
 const BROWSER_DOCK_KEY = 'dj_master_browser_dock_v1';
 const FOLDER_PANEL_COLLAPSED_KEY = 'dj_master_folder_panel_collapsed_v1';
 const ALL_FOLDER_ID = 'all';
 const NEW_FOLDER_DESTINATION = 'new-folder';
 
 function isAudioFile(f: File): boolean {
-  return f.type.startsWith('audio/') || AUDIO_EXT_RE.test(f.name);
+  return isSupportedAudioFile(f);
 }
 
 function fmtTime(sec: number): string {
@@ -414,20 +414,24 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
   return (
     <section
       onDragOver={(e) => {
-        if (e.dataTransfer && isTrackOrFileDrag(e.dataTransfer)) {
+        if (
+          e.dataTransfer &&
+          (Array.from(e.dataTransfer.types || []).includes('Files') ||
+            Array.from(e.dataTransfer.types || []).includes(TRACK_DRAG_MIME))
+        ) {
           e.preventDefault();
-          e.dataTransfer.dropEffect = 'copy';
-          onDragStateChange(channel);
+          e.dataTransfer.dropEffect = e.dataTransfer.types.includes(TRACK_DRAG_MIME)
+            ? 'move'
+            : 'copy';
         }
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-          onDragStateChange(null);
+          // no-op
         }
       }}
       onDrop={(e) => {
         e.preventDefault();
-        onDragStateChange(null);
         if (!e.dataTransfer) return;
         const files = Array.from(e.dataTransfer.files).filter(isAudioFile);
         if (files.length > 0) {
@@ -480,7 +484,7 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 border-l border-white/10 pl-2">
+        <div className="flex shrink-0 items-center gap-1.5 border-l border-white/10 pl-1">
           <div className="text-right">
             <span className="block font-mono text-[8px] font-bold tracking-widest text-white/40">
               BPM
@@ -962,17 +966,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [levels, setLevels] = useState({ bgm: 0, dialogue: 0, master: 0 });
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
-  const [visibleTrackLimit, setVisibleTrackLimit] = useState(200);
-  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedSearchQuery(searchQuery), 180);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
-
-  useEffect(() => {
-    setVisibleTrackLimit(200);
-  }, [debouncedSearchQuery, selectedFolderId, tracks]);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'mass_bgm' | 'situation_bgm' | 'counter_dialogue' | 'comedy' | 'dj_effects' | 'favorites'>('all');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -1031,9 +1025,17 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       setNewUploadFolderName('');
     } else {
       setUploadDestination(NEW_FOLDER_DESTINATION);
-      const directoryName =
-        source === 'folder' ? supportedFiles[0].webkitRelativePath.split('/')[0] : '';
-      setNewUploadFolderName(directoryName);
+      const directoryName = source === 'folder'
+        ? supportedFiles[0].webkitRelativePath.split('/')[0]
+        : 'Imported Audio';
+      const baseName = directoryName.trim() || 'Imported Audio';
+      const existingNames = new Set(folders.map((folder) => folder.name.toLocaleLowerCase()));
+      let uniqueName = baseName;
+      let suffix = 2;
+      while (existingNames.has(uniqueName.toLocaleLowerCase())) {
+        uniqueName = `${baseName} ${suffix++}`;
+      }
+      setNewUploadFolderName(uniqueName);
     }
   };
 
@@ -1049,6 +1051,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       destinationFolderId = uploadDestination;
     }
     onImportFiles(pendingImportFiles, destinationFolderId);
+    setSelectedFolderId(destinationFolderId ?? ALL_FOLDER_ID);
     setPendingImportFiles([]);
     setNewUploadFolderName('');
   };
@@ -1276,28 +1279,37 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   }, []);
 
   const filteredTracks = useMemo(() => {
-    const q = debouncedSearchQuery.trim().toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     return tracks
       .filter((t) => {
-        if (selectedFolderId !== ALL_FOLDER_ID && t.folderId !== selectedFolderId) {
-          return false;
-        }
+        if (selectedFolderId !== ALL_FOLDER_ID && t.folderId !== selectedFolderId) return false;
+        if (categoryFilter === 'favorites' && !t.isFavorite) return false;
+        if (categoryFilter === 'mass_bgm' && t.category !== 'mass_bgm') return false;
+        if (categoryFilter === 'situation_bgm' && t.category !== 'situation_bgm') return false;
+        if (categoryFilter === 'counter_dialogue' && t.category !== 'counter_dialogue') return false;
+        if (categoryFilter === 'comedy' && !`${t.subcategory} ${t.name}`.toLowerCase().includes('comedy')) return false;
+        if (categoryFilter === 'dj_effects' && !`${t.subcategory} ${t.name}`.toLowerCase().includes('dj effect')) return false;
         if (q) {
+          const folderName = folders.find((folder) => folder.id === t.folderId)?.name ?? '';
+          const categoryLabel = t.category === 'mass_bgm'
+            ? 'mass bgm'
+            : t.category === 'situation_bgm'
+              ? 'situation bgm comedy'
+              : 'counter dialogues';
           return (
             t.name.toLowerCase().includes(q) ||
             t.subcategory.toLowerCase().includes(q) ||
+            categoryLabel.includes(q) ||
+            folderName.toLowerCase().includes(q) ||
             (t.fileName?.toLowerCase().includes(q) ?? false)
           );
         }
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [debouncedSearchQuery, selectedFolderId, tracks]);
+  }, [categoryFilter, searchQuery, selectedFolderId, tracks, folders]);
 
-  const visibleFilteredTracks = useMemo(
-    () => filteredTracks.slice(0, visibleTrackLimit),
-    [filteredTracks, visibleTrackLimit]
-  );
+  const visibleFilteredTracks = filteredTracks;
 
   const selectedTracks = useMemo(
     () => tracks.filter((track) => selectedTrackIds.has(track.id)),
@@ -1316,7 +1328,6 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       onDragOver={(e) => {
         if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
           e.preventDefault();
-          setBrowserFileDrag(true);
         }
       }}
       onDragLeave={(e) => {
@@ -1510,6 +1521,18 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
             </button>
           </form>
           {renderFolderChip(ALL_FOLDER_ID, 'All Audio', tracks.length)}
+          <div className="flex shrink-0 items-center gap-1 border-l border-white/10 pl-1.5">
+            {(['all','mass_bgm','situation_bgm','counter_dialogue','comedy','dj_effects','favorites'] as const).map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                onClick={() => setCategoryFilter(filter)}
+                className={`shrink-0 border px-2 py-1 font-mono text-[8px] font-bold ${categoryFilter === filter ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100' : 'border-white/10 bg-[#08090D] text-white/55 hover:text-white'}`}
+              >
+                {filter === 'all' ? 'All' : filter === 'mass_bgm' ? 'Mass BGM' : filter === 'situation_bgm' ? 'Situation' : filter === 'counter_dialogue' ? 'Dialogues' : filter === 'comedy' ? 'Comedy' : filter === 'dj_effects' ? 'DJ Effects' : 'Favorites'}
+              </button>
+            ))}
+          </div>
           {folders.map((folder) =>
             renderFolderChip(folder.id, folder.name, folderCounts.get(folder.id) ?? 0, true)
           )}
@@ -1544,17 +1567,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       )}
 
       {/* Internally Scrollable Track Table */}
-      <div
-        className="flex-1 overflow-x-auto overflow-y-auto"
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 320) {
-            setVisibleTrackLimit((limit) =>
-              limit < filteredTracks.length ? Math.min(filteredTracks.length, limit + 200) : limit
-            );
-          }
-        }}
-      >
+      <div className="flex-1 overflow-x-auto overflow-y-auto">
         {loading ? (
           <div className="flex h-32 items-center justify-center font-mono text-xs text-white/40">
             Loading offline audio library...
@@ -1645,32 +1658,23 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                       />
                     </td>
                     <td className="px-2 py-1 text-white/25 group-hover:text-white/65">
-                      <GripVertical className="h-3 w-3 cursor-grab active:cursor-grabbing" />
+                      <GripVertical className="h-3 w-3 cursor-move" />
                     </td>
                     <td className="px-1 py-1">
                       <button
                         type="button"
                         onClick={() => onTriggerTrack(t)}
-                        aria-label={isPreviewing ? `Stop preview ${t.name}` : `Preview ${t.name}`}
-                        title={
-                          isPreviewing
-                            ? 'Stop preview (does not change decks)'
-                            : 'Preview track (does not change Deck A or B)'
-                        }
-                        className={`flex h-5 w-5 items-center justify-center border transition ${
-                          isPreviewing
-                            ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
-                            : 'border-white/12 bg-[#06070A] text-white/65 hover:border-white/35 hover:text-white'
-                        }`}
+                        className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-[#08090D] text-white transition hover:bg-white/10"
+                        aria-label={`Preview ${t.name}`}
                       >
-                        {isPreviewing ? (
-                          <Square className="h-2.5 w-2.5 fill-current" />
+                        {previewTrackId === t.id ? (
+                          <Pause className="h-4 w-4 fill-current" />
                         ) : (
-                          <Play className="h-2.5 w-2.5 translate-x-[0.5px] fill-current" />
+                          <Play className="h-4 w-4 fill-current" />
                         )}
                       </button>
                     </td>
-                    <td className="min-w-[320px] px-2 py-2">
+                    <td className="px-2 py-1 text-white/90">
                       <div className="flex items-center justify-between gap-2">
                         <span title={t.name} className="truncate text-base font-semibold text-white/90 sm:text-lg">
                           {t.name}
@@ -1682,7 +1686,6 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                               setTracksToMove([t]);
                               setMoveDestinationFolderId('');
                             }}
-                            aria-label={`Move ${t.name} to a folder`}
                             title="Move to folder"
                             className="flex items-center gap-1 border border-white/10 bg-[#08090D] px-1.5 py-1 font-mono text-[9px] font-bold text-white/65 hover:border-violet-400/45 hover:text-violet-100"
                           >
@@ -1849,7 +1852,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
         {/* COMPACT 2-ROW CENTRAL MIXER */}
         <section className="flex flex-col justify-between gap-1.5 bg-[#0F1116] p-2">
           <div className="flex items-center justify-between border-b border-white/10 pb-1">
-            <span className="font-mono text-[9px] font-extrabold tracking-widest text-white">
+            <span className="font-mono text-[9px] font-extrabold tracking-wider text-white">
               CH A
             </span>
             <button
@@ -1999,11 +2002,12 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                   min={0}
                   max={1}
                   step={0.01}
-                  value={settings.masterMuted ? 0 : settings.masterVolume}
-                  aria-label="Master output volume"
-                  onChange={(e) =>
-                    onUpdateSettings({ masterVolume: Number(e.target.value), masterMuted: false })
-                  }
+                  value={bgmState.muted ? 0 : settings.bgmVolume}
+                  aria-label="Channel A volume fader"
+                  onChange={(e) => {
+                    onUpdateSettings({ bgmVolume: Number(e.target.value) });
+                    if (bgmState.muted) onToggleChannelMute('bgm');
+                  }}
                   className="dj-vertical-fader"
                   style={{ height: '86px', width: '22px' }}
                 />
@@ -2017,7 +2021,10 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                   step={0.01}
                   value={dialogueState.muted ? 0 : settings.dialogueVolume}
                   aria-label="Channel B volume fader"
-                  onChange={(e) => onUpdateSettings({ dialogueVolume: Number(e.target.value) })}
+                  onChange={(e) => {
+                    onUpdateSettings({ dialogueVolume: Number(e.target.value) });
+                    if (dialogueState.muted) onToggleChannelMute('dialogue');
+                  }}
                   className="dj-vertical-fader"
                   style={{ height: '86px', width: '22px' }}
                 />
@@ -2275,7 +2282,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
           {PAD_CONFIG.map((pad) => {
             const handlePress = () => {
               if (pad.kind === 'hotcue') onTriggerHotCue(lastActiveChannel, 0);
-              else if (pad.kind === 'loop') onToggleLoopRegion(lastActiveChannel);
+              else if (pad.kind === 'loop' ) onToggleLoopRegion(lastActiveChannel);
               else onPlayDjFx(pad.id);
             };
             const isActiveLoop = pad.kind === 'loop' && loopRegions[lastActiveChannel].active;
@@ -2304,7 +2311,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac"
+        accept="audio/*,video/*,.aif,.aiff,.aifc,.ape,.wv,.wma,.ac3,.dts,.amr,.awb,.caf,.au,.snd,.mid,.midi,.mka,.mkv,.mp2,.mpga,.ra,.ram,.voc,.3gp,.3g2,.mov,.avi,.wmv,.m4v,.mpeg,.mpg,.flv"
         multiple
         className="hidden"
         onChange={(e) => {
@@ -2318,7 +2325,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
         type="file"
         webkitdirectory=""
         multiple
-        accept="audio/*,.mp3,.wav,.m4a,.flac,.aac"
+        accept="audio/*,video/*,.aif,.aiff,.aifc,.ape,.wv,.wma,.ac3,.dts,.amr,.awb,.caf,.au,.snd,.mid,.midi,.mka,.mkv,.mp2,.mpga,.ra,.ram,.voc,.3gp,.3g2,.mov,.avi,.wmv,.m4v,.mpeg,.mpg,.flv"
         className="hidden"
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []).filter(isAudioFile);

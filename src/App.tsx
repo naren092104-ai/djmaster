@@ -8,7 +8,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { useSoundEngine } from './hooks/useSoundEngine';
 import { AudioChannel, MainCategory, SoundTrack, TrackFolder } from './types/sound';
-import { analyzeAudioFile, buildTrackFromFile } from './utils/audioImporter';
+import { analyzeAudioFile, buildTrackFromFile, isSupportedAudioFile } from './utils/audioImporter';
 import {
   deleteTrackRecord,
   deleteTrackFolder,
@@ -129,7 +129,11 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([initializeTracks(), getAllTrackFolders()])
+    (async () => {
+      const initial = await initializeTracks();
+      const initialFolders = await getAllTrackFolders();
+      return [initial, initialFolders] as const;
+    })()
       .then(([initial, initialFolders]) => {
         if (!active) return;
         setTracks(initial);
@@ -341,24 +345,45 @@ export default function App() {
       folderId?: string | null
     ) => {
       if (files.length === 0) return;
+      const importableFiles = files.filter(isSupportedAudioFile);
+      const ignoredMetadataFiles = files.length - importableFiles.length;
+      if (importableFiles.length === 0) {
+        showToast(
+          ignoredMetadataFiles > 0
+            ? `Ignored ${ignoredMetadataFiles} macOS metadata file${ignoredMetadataFiles === 1 ? '' : 's'}; choose the parent folder containing the real audio files, not its __MACOSX folder.`
+            : 'No supported audio files found.',
+          'error'
+        );
+        return;
+      }
       setImporting(true);
       const added: SoundTrack[] = [];
+      const filedDuplicates: SoundTrack[] = [];
       const workingPool: SoundTrack[] = [...tracks];
       const existingHashes = new Set(tracks.map((t) => t.audioHash).filter(Boolean));
       let autoDeletedDupes = 0;
       let flaggedDupes = 0;
       let failed = 0;
+      let firstFailureReason = '';
 
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        setImportProgress({ done: i, total: files.length, currentName: file.name });
+      for (let i = 0; i < importableFiles.length; i++) {
+        const file = importableFiles[i];
+        setImportProgress({ done: i, total: importableFiles.length, currentName: file.name });
         try {
           const { track: importedTrack, blob } = await buildTrackFromFile(file, override);
           const track = folderId ? { ...importedTrack, folderId } : importedTrack;
           if (autoDeleteConfig.enabled) {
             const match = findSimilarAudioMatch(workingPool, track);
             if (match) {
-              autoDeletedDupes++;
+              if (folderId && match.match.folderId !== folderId) {
+                const filedMatch = { ...match.match, folderId };
+                await saveTrack(filedMatch);
+                const poolIndex = workingPool.findIndex((item) => item.id === filedMatch.id);
+                if (poolIndex >= 0) workingPool[poolIndex] = filedMatch;
+                filedDuplicates.push(filedMatch);
+              } else {
+                autoDeletedDupes++;
+              }
               continue;
             }
           } else if (track.audioHash && existingHashes.has(track.audioHash)) {
@@ -368,17 +393,25 @@ export default function App() {
           await saveTrack(track, blob);
           workingPool.push(track);
           added.push(track);
-        } catch {
+        } catch (error) {
           failed++;
+          if (!firstFailureReason && error instanceof Error) firstFailureReason = error.message;
         }
       }
 
-      setImportProgress({ done: files.length, total: files.length, currentName: 'Done' });
-      if (added.length > 0) {
-        setTracks((prev) => [...prev, ...added]);
+      setImportProgress({ done: importableFiles.length, total: importableFiles.length, currentName: 'Done' });
+      if (added.length > 0 || filedDuplicates.length > 0) {
+        const filedById = new Map(filedDuplicates.map((track) => [track.id, track]));
+        setTracks((prev) => [
+          ...prev.map((track) => filedById.get(track.id) ?? track),
+          ...added,
+        ]);
         setNewlyImportedIds((prev) => [...prev, ...added.map((t) => t.id)]);
         refreshStorage();
         const details: string[] = [];
+        if (filedDuplicates.length > 0) {
+          details.push(`filed ${filedDuplicates.length} existing duplicate${filedDuplicates.length === 1 ? '' : 's'} into the selected folder`);
+        }
         if (autoDeletedDupes > 0) {
           details.push(
             `auto-deleted ${autoDeletedDupes} exact/similar duplicate${autoDeletedDupes === 1 ? '' : 's'}`
@@ -389,9 +422,12 @@ export default function App() {
             `${flaggedDupes} potential duplicate${flaggedDupes === 1 ? '' : 's'} flagged in Duplicates`
           );
         }
-        if (failed > 0) details.push(`${failed} skipped`);
+        if (failed > 0) details.push(`${failed} skipped${firstFailureReason ? `: ${firstFailureReason}` : ''}`);
+        if (ignoredMetadataFiles > 0) {
+          details.push(`ignored ${ignoredMetadataFiles} macOS metadata sidecar${ignoredMetadataFiles === 1 ? '' : 's'}`);
+        }
         showToast(
-          `Imported ${added.length} file${added.length === 1 ? '' : 's'}${
+          `${added.length > 0 ? `Imported ${added.length} file${added.length === 1 ? '' : 's'}` : 'No new files imported'}${
             details.length > 0 ? ` · ${details.join(' · ')}` : ''
           }.`
         );
@@ -400,7 +436,10 @@ export default function App() {
           `Auto-deleted ${autoDeletedDupes} exact/similar duplicate${autoDeletedDupes === 1 ? '' : 's'} — already in library.`
         );
       } else {
-        showToast('No supported audio files found.', 'error');
+        const details = [firstFailureReason, ignoredMetadataFiles > 0
+          ? `Ignored ${ignoredMetadataFiles} macOS metadata sidecar file${ignoredMetadataFiles === 1 ? '' : 's'}.`
+          : ''].filter(Boolean);
+        showToast(details.join(' ') || 'No supported audio files found.', 'error');
       }
 
       window.setTimeout(() => {
@@ -543,7 +582,12 @@ export default function App() {
   const handleDropFilesToDeck = useCallback(
     async (channel: AudioChannel, files: File[]) => {
       if (files.length === 0) return;
-      const first = files[0];
+      const importableFiles = files.filter(isSupportedAudioFile);
+      if (importableFiles.length === 0) {
+        showToast('Ignored macOS metadata files; drop an actual audio file onto the deck.', 'error');
+        return;
+      }
+      const first = importableFiles[0];
       try {
         const workingPool: SoundTrack[] = [...tracks];
         const { track, blob } = await buildTrackFromFile(first, { channel });
@@ -561,9 +605,9 @@ export default function App() {
           workingPool.push(track);
         }
 
-        for (let i = 1; i < files.length; i++) {
+        for (let i = 1; i < importableFiles.length; i++) {
           try {
-            const extra = await buildTrackFromFile(files[i]);
+            const extra = await buildTrackFromFile(importableFiles[i]);
             if (autoDeleteConfig.enabled && findSimilarAudioMatch(workingPool, extra.track)) {
               autoSkipped++;
               continue;
@@ -595,8 +639,8 @@ export default function App() {
             }.`
           );
         }
-      } catch {
-        showToast('Could not import this audio file.', 'error');
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : 'Could not import this audio file.', 'error');
       }
     },
     [autoDeleteConfig.enabled, engine, refreshStorage, showToast, tracks]

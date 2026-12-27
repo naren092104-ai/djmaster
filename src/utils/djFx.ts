@@ -42,10 +42,20 @@ export function getSharedAudioContext(): AudioContext | null {
   if (!sharedCtx || sharedCtx.state === 'closed') {
     sharedCtx = new AudioCtx();
   }
-  if (sharedCtx.state === 'suspended') {
-    sharedCtx.resume().catch(() => {});
-  }
   return sharedCtx;
+}
+
+export async function resumeSharedAudioContext(): Promise<AudioContext | null> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return null;
+  if (ctx.state !== 'running') {
+    try {
+      await ctx.resume();
+    } catch {
+      // Autoplay may still be blocked until the browser receives a real gesture.
+    }
+  }
+  return ctx;
 }
 
 function makeNoiseBuffer(ctx: AudioContext, dur: number): AudioBuffer {

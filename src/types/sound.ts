@@ -37,6 +37,14 @@ export interface DeckEqSettings {
   gain: number; // 0.25 to 2.0 (trim gain multiplier)
 }
 
+export type VocalKillMode = 'normal' | 'reduce' | 'instrumental';
+
+export interface VocalKillSettings {
+  enabled: boolean;
+  mode: VocalKillMode;
+  intensity: number;
+}
+
 export interface DeckFxSettings {
   echo: boolean;
   reverb: boolean;
@@ -108,4 +116,6 @@ export interface SoundSettings {
   bgmFx: DeckFxSettings;
   dialogueFx: DeckFxSettings;
   headphoneCue: AudioChannel | null;
+  bgmVocalKill: VocalKillSettings;
+  dialogueVocalKill: VocalKillSettings;
 }

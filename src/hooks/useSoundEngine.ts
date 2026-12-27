@@ -7,9 +7,11 @@ import {
   DeckLoopRegion,
   SoundSettings,
   SoundTrack,
+  VocalKillSettings,
 } from '../types/sound';
-import { getBlobOrRegenerateSample } from '../utils/db';
-import { DjFxId, getSharedAudioContext, triggerDjFx } from '../utils/djFx';
+import { getAudioBlob, getBlobOrRegenerateSample, saveTrack } from '../utils/db';
+import { DjFxId, getSharedAudioContext, resumeSharedAudioContext, triggerDjFx } from '../utils/djFx';
+import { transcodeToBrowserAudio } from '../utils/browserAudioDecoder';
 
 const SETTINGS_KEY = 'tamil_sound_box_settings_v3';
 const LOADED_DECKS_KEY = 'dj_master_loaded_decks_v1';
@@ -25,6 +27,12 @@ export const DEFAULT_EQ: DeckEqSettings = {
 export const DEFAULT_FX: DeckFxSettings = {
   echo: false,
   reverb: false,
+};
+
+export const DEFAULT_VOCAL_KILL: VocalKillSettings = {
+  enabled: false,
+  mode: 'normal',
+  intensity: 65,
 };
 
 const EMPTY_LOOP: DeckLoopRegion = {
@@ -50,6 +58,8 @@ const DEFAULT_SETTINGS: SoundSettings = {
   bgmFx: { ...DEFAULT_FX },
   dialogueFx: { ...DEFAULT_FX },
   headphoneCue: null,
+  bgmVocalKill: { ...DEFAULT_VOCAL_KILL },
+  dialogueVocalKill: { ...DEFAULT_VOCAL_KILL },
 };
 
 function loadSettings(): SoundSettings {
@@ -64,6 +74,8 @@ function loadSettings(): SoundSettings {
       dialogueEq: { ...DEFAULT_EQ, ...(parsed.dialogueEq ?? {}) },
       bgmFx: { ...DEFAULT_FX, ...(parsed.bgmFx ?? {}) },
       dialogueFx: { ...DEFAULT_FX, ...(parsed.dialogueFx ?? {}) },
+      bgmVocalKill: { ...DEFAULT_VOCAL_KILL, ...(parsed.bgmVocalKill ?? {}) },
+      dialogueVocalKill: { ...DEFAULT_VOCAL_KILL, ...(parsed.dialogueVocalKill ?? {}) },
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -98,6 +110,14 @@ interface DeckAudioGraph {
   gain: GainNode;
   analyser: AnalyserNode;
   data: Uint8Array<ArrayBuffer>;
+  vocalSplitter: ChannelSplitterNode;
+  vocalMerger: ChannelMergerNode;
+  vocalDryLeft: GainNode;
+  vocalDryRight: GainNode;
+  vocalMidLeft: GainNode;
+  vocalMidRight: GainNode;
+  vocalSideLeft: GainNode;
+  vocalSideRight: GainNode;
 }
 
 interface MasterAudioGraph {
@@ -175,38 +195,84 @@ function createDeckGraph(
   analyser.smoothingTimeConstant = 0.78;
   const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
 
-  // Main dry chain
+  const vocalSplitter = ctx.createChannelSplitter(2);
+  const vocalMerger = ctx.createChannelMerger(2);
+  const vocalDryLeft = ctx.createGain();
+  const vocalDryRight = ctx.createGain();
+  const vocalMidLeft = ctx.createGain();
+  const vocalMidRight = ctx.createGain();
+  const vocalSideLeft = ctx.createGain();
+  const vocalSideRight = ctx.createGain();
+
+  // Main EQ/filter chain feeds the mid-side processor.
   source.connect(trim);
   trim.connect(low);
   low.connect(mid);
   mid.connect(high);
   high.connect(sweep);
-  sweep.connect(gain);
+  sweep.connect(vocalSplitter);
 
-  // Echo send parallel path
-  sweep.connect(echoSend);
+  // Dry stereo, center-mid, and side channels are mixed by the merger.
+  vocalSplitter.connect(vocalDryLeft, 0, 0);
+  vocalSplitter.connect(vocalDryRight, 1, 0);
+  vocalSplitter.connect(vocalMidLeft, 0, 0);
+  vocalSplitter.connect(vocalMidRight, 1, 0);
+  vocalSplitter.connect(vocalSideLeft, 0, 0);
+  vocalSplitter.connect(vocalSideRight, 1, 0);
+
+  vocalDryLeft.connect(vocalMerger, 0, 0);
+  vocalMidLeft.connect(vocalMerger, 0, 0);
+  vocalSideLeft.connect(vocalMerger, 0, 0);
+
+  vocalDryRight.connect(vocalMerger, 0, 1);
+  vocalMidRight.connect(vocalMerger, 0, 1);
+  vocalSideRight.connect(vocalMerger, 0, 1);
+
+  vocalMerger.connect(gain);
+  gain.connect(analyser);
+  analyser.connect(destination);
+
+  // Echo/reverb process the final mid-side output.
+  vocalMerger.connect(echoSend);
   echoSend.connect(echoDelay);
   echoDelay.connect(echoLp);
   echoLp.connect(echoFb);
   echoFb.connect(echoDelay);
   echoLp.connect(gain);
 
-  // Reverb send parallel path
-  sweep.connect(reverbSend);
+  vocalMerger.connect(reverbSend);
   reverbSend.connect(convolver);
   convolver.connect(reverbWet);
   reverbWet.connect(gain);
 
-  gain.connect(analyser);
-  analyser.connect(destination);
-
-  return { source, trim, low, mid, high, sweep, echoSend, reverbSend, gain, analyser, data };
+  return {
+    source,
+    trim,
+    low,
+    mid,
+    high,
+    sweep,
+    echoSend,
+    reverbSend,
+    gain,
+    analyser,
+    data,
+    vocalSplitter,
+    vocalMerger,
+    vocalDryLeft,
+    vocalDryRight,
+    vocalMidLeft,
+    vocalMidRight,
+    vocalSideLeft,
+    vocalSideRight,
+  };
 }
 
 function applyEqToGraph(
   graph: DeckAudioGraph,
   eq: DeckEqSettings,
   fx: DeckFxSettings,
+  vocalKill: VocalKillSettings,
   now: number
 ) {
   graph.trim.gain.setTargetAtTime(Math.max(0.25, Math.min(2.0, eq.gain ?? 1)), now, 0.02);
@@ -233,6 +299,32 @@ function applyEqToGraph(
     graph.sweep.frequency.setTargetAtTime(freq, now, 0.02);
     graph.sweep.Q.setTargetAtTime(1.6, now, 0.02);
   }
+
+  const vk = Math.max(0, Math.min(1, vocalKill.intensity ?? 0));
+  const vkBlend = Math.max(0, Math.min(1, vocalKill.enabled ? 1 : 0));
+  const dryWet = Math.min(1, 0.7 + vk * 0.3);
+  const midSide = Math.min(1, 0.5 + vk * 0.5);
+  graph.vocalDryLeft.gain.setTargetAtTime(1 - dryWet, now, 0.03);
+  graph.vocalDryRight.gain.setTargetAtTime(1 - dryWet, now, 0.03);
+  graph.vocalMidLeft.gain.setTargetAtTime(midSide, now, 0.03);
+  graph.vocalMidRight.gain.setTargetAtTime(midSide, now, 0.03);
+  graph.vocalSideLeft.gain.setTargetAtTime(vkBlend, now, 0.03);
+  graph.vocalSideRight.gain.setTargetAtTime(vkBlend, now, 0.03);
+
+  const enabled = vocalKill.enabled && vocalKill.mode !== 'normal';
+  const blend = enabled ? Math.max(0, Math.min(1, (vocalKill.intensity ?? 65) / 100)) : 0;
+  const midFactor = !enabled
+    ? 1
+    : vocalKill.mode === 'instrumental'
+      ? 0.08
+      : 0.42;
+
+  graph.vocalDryLeft.gain.setTargetAtTime(1 - blend, now, 0.018);
+  graph.vocalDryRight.gain.setTargetAtTime(1 - blend, now, 0.018);
+  graph.vocalMidLeft.gain.setTargetAtTime(0.5 * blend * midFactor, now, 0.018);
+  graph.vocalMidRight.gain.setTargetAtTime(0.5 * blend * midFactor, now, 0.018);
+  graph.vocalSideLeft.gain.setTargetAtTime(0.5 * blend, now, 0.018);
+  graph.vocalSideRight.gain.setTargetAtTime(-0.5 * blend, now, 0.018);
 }
 
 function computeRmsLevel(analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>): number {
@@ -359,7 +451,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   const ensureAudioGraph = useCallback((): MasterAudioGraph | null => {
     if (graphRef.current) {
       if (graphRef.current.ctx.state === 'suspended') {
-        graphRef.current.ctx.resume().catch(() => {});
+        void resumeSharedAudioContext();
       }
       return graphRef.current;
     }
@@ -372,6 +464,10 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     if (!ctx) return null;
 
     try {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+
       const masterGain = ctx.createGain();
       masterGain.gain.value = 1;
 
@@ -442,8 +538,14 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       graph.masterGain.gain.setTargetAtTime(masterEffective, now, 0.018);
       graph.bgm.gain.gain.setTargetAtTime(bgmEffective, now, 0.018);
       graph.dialogue.gain.gain.setTargetAtTime(dlgEffective, now, 0.018);
-      applyEqToGraph(graph.bgm, s.bgmEq ?? DEFAULT_EQ, s.bgmFx ?? DEFAULT_FX, now);
-      applyEqToGraph(graph.dialogue, s.dialogueEq ?? DEFAULT_EQ, s.dialogueFx ?? DEFAULT_FX, now);
+      applyEqToGraph(graph.bgm, s.bgmEq ?? DEFAULT_EQ, s.bgmFx ?? DEFAULT_FX, s.bgmVocalKill, now);
+      applyEqToGraph(
+        graph.dialogue,
+        s.dialogueEq ?? DEFAULT_EQ,
+        s.dialogueFx ?? DEFAULT_FX,
+        s.dialogueVocalKill,
+        now
+      );
     }
 
     if (bgmAudioRef.current) {
@@ -676,6 +778,40 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     return url;
   }, []);
 
+  const recoverUnsupportedAudio = useCallback(async (track: SoundTrack, el: HTMLAudioElement) => {
+    const sourceBlob = await getAudioBlob(track.id);
+    if (!sourceBlob) throw new Error(`The audio file for "${track.name}" is missing from local storage.`);
+
+    const playableBlob = await transcodeToBrowserAudio(sourceBlob, track.fileName);
+    const repairedTrack: SoundTrack = {
+      ...track,
+      fileName: `${track.name || 'audio'}.mp3`,
+      mimeType: 'audio/mpeg',
+      sizeBytes: playableBlob.size,
+    };
+    await saveTrack(repairedTrack, playableBlob);
+
+    const oldUrl = urlCacheRef.current.get(track.id);
+    const playableUrl = URL.createObjectURL(playableBlob);
+    urlCacheRef.current.delete(track.id);
+    urlCacheRef.current.set(track.id, playableUrl);
+    el.pause();
+    el.src = playableUrl;
+    el.load();
+
+    if (
+      oldUrl &&
+      ![bgmAudioRef.current?.src, dialogueAudioRef.current?.src, previewAudioRef.current?.src].includes(oldUrl)
+    ) {
+      URL.revokeObjectURL(oldUrl);
+    }
+  }, []);
+
+  const isAudioDecodeFailure = (el: HTMLAudioElement, error: DOMException | null) =>
+    error?.name === 'NotSupportedError' ||
+    el.error?.code === MediaError.MEDIA_ERR_DECODE ||
+    el.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+
   const loadTrackToDeck = useCallback(
     async (
       channel: AudioChannel,
@@ -715,8 +851,36 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
           setState((prev) => ({ ...prev, status: 'playing' }));
           setLastActiveChannel(channel);
           applyMixParams();
-        } catch {
-          onError?.(`Could not resume "${track.name}".`);
+        } catch (error) {
+          const domError = error instanceof DOMException ? error : null;
+          if (domError?.name === 'AbortError') return;
+          if (domError?.name === 'NotAllowedError' || domError?.name === 'SecurityError') {
+            setState((prev) => ({ ...prev, status: 'paused' }));
+            if (domError.name === 'SecurityError') {
+              onError?.('The browser denied access to this audio source. Re-import the local audio file and try again.');
+            }
+          } else if (isAudioDecodeFailure(el, domError)) {
+            try {
+              await recoverUnsupportedAudio(track, el);
+              applyMixParams();
+              await el.play();
+              setState((prev) => ({ ...prev, status: 'playing' }));
+              setLastActiveChannel(channel);
+              onTrackPlayed(track.id);
+            } catch (recoveryError) {
+              const recoveryDomError = recoveryError instanceof DOMException ? recoveryError : null;
+              if (recoveryDomError?.name === 'NotAllowedError') {
+                setState((prev) => ({ ...prev, status: 'paused' }));
+              } else {
+                setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+                onError?.(recoveryError instanceof Error ? recoveryError.message : 'This audio could not be decoded in the browser.');
+              }
+            }
+          } else if (el.error && el.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+            onError?.('The browser cannot decode this audio. It may use an unsupported codec or be damaged; try an MP3, WAV, M4A, AAC, or OGG file.');
+          } else {
+            onError?.('Unable to resume playback. The loaded audio file may be damaged or missing.');
+          }
         }
         return;
       }
@@ -736,6 +900,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const sourceChanged = el.src !== url;
       if (sourceChanged) {
         el.src = url;
+        el.load();
         // A newly assigned blob URL starts at its beginning. Seeking before
         // metadata is available can make Chromium request an invalid byte range.
       } else if (isSameTrack && el.currentTime > 0) {
@@ -787,14 +952,42 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         await el.play();
         applyMixParams();
         onTrackPlayed(track.id);
-      } catch {
-        setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
-        onError?.(
-          `Browser blocked playback for "${track.name}". Click once on the page and try again.`
-        );
+      } catch (error) {
+        const domError = error instanceof DOMException ? error : null;
+        if (domError?.name === 'AbortError') return;
+        if (domError?.name === 'NotAllowedError' || domError?.name === 'SecurityError') {
+          setState((prev) => ({ ...prev, status: 'paused' }));
+          if (domError.name === 'SecurityError') {
+            onError?.('The browser denied access to this audio source. Re-import the local audio file and try again.');
+          }
+        } else if (isAudioDecodeFailure(el, domError)) {
+          try {
+            await recoverUnsupportedAudio(track, el);
+            applyMixParams();
+            await el.play();
+            setState((prev) => ({ ...prev, status: 'playing' }));
+            setLastActiveChannel(channel);
+            onTrackPlayed(track.id);
+          } catch (recoveryError) {
+            const recoveryDomError = recoveryError instanceof DOMException ? recoveryError : null;
+            if (recoveryDomError?.name === 'NotAllowedError') {
+              setState((prev) => ({ ...prev, status: 'paused' }));
+            } else {
+              setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+              onError?.(recoveryError instanceof Error ? recoveryError.message : 'This audio could not be decoded in the browser.');
+            }
+          }
+        } else if (el.error && el.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+          onError?.('The browser cannot decode this audio. It may use an unsupported codec or be damaged; try an MP3, WAV, M4A, AAC, or OGG file.');
+        } else {
+          onError?.('Unable to play the track. The audio file may be damaged or missing.');
+        }
+        if (domError?.name !== 'NotAllowedError' && !isAudioDecodeFailure(el, domError)) {
+          setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+        }
       }
     },
-    [applyMixParams, ensureAudioGraph, onError, onTrackPlayed, resolveBlobUrl, stopChannel]
+    [applyMixParams, ensureAudioGraph, onError, onTrackPlayed, recoverUnsupportedAudio, resolveBlobUrl, stopChannel]
   );
 
   const togglePreviewTrack = useCallback(
@@ -822,9 +1015,19 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       setPreviewTrackId(track.id);
       try {
         await el.play();
-      } catch {
+      } catch (error) {
         setPreviewTrackId(null);
-        onError?.(`Could not preview "${track.name}".`);
+        const domError = error instanceof DOMException ? error : null;
+        if (domError?.name === 'AbortError') return;
+        if (domError?.name === 'NotAllowedError' || domError?.name === 'SecurityError') {
+          if (domError.name === 'SecurityError') {
+            onError?.(`The browser denied access to "${track.name}". Re-import the audio file and try again.`);
+          }
+        } else if (el.error && el.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+          onError?.(`The browser cannot decode "${track.name}". It may use an unsupported codec or be damaged; try an MP3, WAV, M4A, AAC, or OGG file.`);
+        } else {
+          onError?.(`Could not preview "${track.name}". The audio file may be damaged or missing.`);
+        }
       }
     },
     [ensureAudioGraph, onError, resolveBlobUrl, stopPreview]
@@ -892,11 +1095,35 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         await el.play();
         setState((prev) => ({ ...prev, status: 'playing' }));
         setLastActiveChannel(channel);
-      } catch {
-        onError?.('Unable to resume playback.');
+      } catch (error) {
+        const domError = error instanceof DOMException ? error : null;
+        if (domError?.name === 'AbortError') return;
+        if (domError?.name === 'NotAllowedError' || domError?.name === 'SecurityError') {
+          setState((prev) => ({ ...prev, status: 'paused' }));
+          if (domError.name === 'SecurityError') {
+            onError?.('The browser denied access to this audio source. Re-import the local audio file and try again.');
+          }
+        } else if (isAudioDecodeFailure(el, domError)) {
+          const track = tracksRef.current.find((item) => item.id === stateRef.current.trackId);
+          if (!track) {
+            onError?.('The loaded audio is missing from the library.');
+            return;
+          }
+          try {
+            await recoverUnsupportedAudio(track, el);
+            setState((prev) => ({ ...prev, status: 'paused', currentTime: 0 }));
+          } catch (recoveryError) {
+            setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+            onError?.(recoveryError instanceof Error ? recoveryError.message : 'This audio could not be decoded in the browser.');
+          }
+        } else if (el.error && el.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+          onError?.('The browser cannot decode this audio. It may use an unsupported codec or be damaged; try an MP3, WAV, M4A, AAC, or OGG file.');
+        } else {
+          onError?.('Unable to resume playback. The loaded audio file may be damaged or missing.');
+        }
       }
     },
-    [applyMixParams, ensureAudioGraph, onError, stopChannel]
+    [applyMixParams, ensureAudioGraph, onError, recoverUnsupportedAudio, stopChannel]
   );
 
   const togglePlayPauseChannel = useCallback(
@@ -1175,137 +1402,150 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const s = settingsRef.current;
       if (s.masterMuted) return;
       const graph = ensureAudioGraph();
-      if (graph) {
-        // Route into masterGain so DJ FX hit real VU meters & live mix recordings
-        triggerDjFx(id, 1, graph.ctx, graph.masterGain);
-      } else {
-        triggerDjFx(id, s.masterVolume);
-      }
+      if (!graph) return;
+
+      void triggerDjFx(id, s.masterVolume, graph.ctx, graph.recordDest ?? graph.masterGain);
     },
     [ensureAudioGraph]
   );
 
   const startRecording = useCallback(() => {
+    if (isRecording || typeof MediaRecorder === 'undefined') return;
     const graph = ensureAudioGraph();
-    if (!graph || !graph.recordDest || typeof MediaRecorder === 'undefined') {
-      onError?.('Mix recording is not supported in this browser.');
+    if (!graph?.recordDest) {
+      onError?.('Recording is not supported by this browser.');
       return;
     }
 
-    if (lastRecordingUrlRef.current) {
-      URL.revokeObjectURL(lastRecordingUrlRef.current);
-      setLastRecordingUrl(null);
-    }
-
-    recordChunksRef.current = [];
-    const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
-    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
-
     try {
-      const recorder = mimeType
-        ? new MediaRecorder(graph.recordDest.stream, { mimeType })
-        : new MediaRecorder(graph.recordDest.stream);
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          recordChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = () => {
-        const blob = new Blob(recordChunksRef.current, {
-          type: mimeType || 'audio/webm',
-        });
-        if (blob.size > 0) {
-          const url = URL.createObjectURL(blob);
-          setLastRecordingUrl(url);
-        }
-        setIsRecording(false);
-        if (recordTimerRef.current !== null) {
-          window.clearInterval(recordTimerRef.current);
-          recordTimerRef.current = null;
-        }
-      };
-
-      recorder.start(250);
+      const recorder = new MediaRecorder(graph.recordDest.stream);
       mediaRecorderRef.current = recorder;
-      setIsRecording(true);
+      recordChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) recordChunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (lastRecordingUrlRef.current) URL.revokeObjectURL(lastRecordingUrlRef.current);
+        const url = URL.createObjectURL(blob);
+        lastRecordingUrlRef.current = url;
+        setLastRecordingUrl(url);
+        recordChunksRef.current = [];
+      };
+      recorder.start(1000);
       setRecordingSeconds(0);
-
+      setIsRecording(true);
+      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = window.setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
+        setRecordingSeconds((seconds) => seconds + 1);
       }, 1000);
     } catch {
-      onError?.('Could not start mix recording.');
+      onError?.('Unable to start mix recording.');
     }
-  }, [ensureAudioGraph, onError]);
+  }, [ensureAudioGraph, isRecording, onError]);
 
   const stopRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
     }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
     mediaRecorderRef.current = null;
+    setIsRecording(false);
   }, []);
 
   const clearRecording = useCallback(() => {
     if (lastRecordingUrlRef.current) {
       URL.revokeObjectURL(lastRecordingUrlRef.current);
-      setLastRecordingUrl(null);
+      lastRecordingUrlRef.current = null;
     }
-    setRecordingSeconds(0);
+    setLastRecordingUrl(null);
   }, []);
 
-  const isBgmDucked =
-    settings.duckBgmOnDialogue &&
-    dialogueState.status === 'playing' &&
-    !dialogueState.muted &&
-    !settings.masterMuted &&
-    bgmState.status === 'playing';
-
+  // First unlock of audio context and HTML audio elements
   useEffect(() => {
+    let unlocked = false;
     const unlockAudio = () => {
+      void resumeSharedAudioContext();
       ensureAudioGraph();
+
+      if (unlocked) return;
+      unlocked = true;
+      const elements = [
+        bgmAudioRef.current,
+        dialogueAudioRef.current,
+        previewAudioRef.current,
+      ].filter((element): element is HTMLAudioElement => Boolean(element));
+
+      for (const element of elements) {
+        if (!element.paused || !element.src) continue;
+        const wasMuted = element.muted;
+        element.muted = true;
+        const playPromise = element.play();
+        void playPromise
+          .then(() => {
+            element.pause();
+            element.muted = wasMuted;
+          })
+          .catch(() => {
+            element.muted = wasMuted;
+          });
+      }
     };
-    window.addEventListener('pointerdown', unlockAudio, { once: true });
-    window.addEventListener('keydown', unlockAudio, { once: true });
+
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio);
+    window.addEventListener('click', unlockAudio);
     return () => {
       window.removeEventListener('pointerdown', unlockAudio);
       window.removeEventListener('keydown', unlockAudio);
+      window.removeEventListener('click', unlockAudio);
     };
   }, [ensureAudioGraph]);
 
   return {
     settings,
-    updateSettings,
-    updateDeckEq: toggleDeckEq,
-    resetDeckEq,
-    toggleDeckFx,
     bgmState,
     dialogueState,
     cuePoints,
     hotCues,
     loopRegions,
-    lastActiveChannel,
-    isBgmDucked,
-    isAutoFading,
+    previewTrackId,
     isRecording,
     recordingSeconds,
     lastRecordingUrl,
+    isAutoFading,
+    lastActiveChannel,
+    isBgmDucked: settings.duckBgmOnDialogue && dialogueState.status === 'playing',
     getLevels,
-    previewTrackId,
     togglePreviewTrack,
-    stopPreview,
+    togglePlayPauseChannel,
+    startRecording,
+    stopRecording,
+    clearRecording,
+    setSettings,
+    setBgmState,
+    setDialogueState,
+    setCuePoints,
+    setHotCues,
+    setLoopRegions,
+    setPreviewTrackId,
+    setIsRecording,
+    setRecordingSeconds,
+    setLastRecordingUrl,
+    setIsAutoFading,
     loadTrackToDeck,
     playTrack,
     stopChannel,
+    stopPreview,
     stopAll,
-    pauseChannel,
-    resumeChannel,
-    togglePlayPauseChannel,
     seekChannel,
     nudgeDeck,
     setDeckCue,
     jumpToCue,
+    toggleChannelMute,
+    toggleDeckFx,
     triggerHotCue,
     clearHotCue,
     setLoopIn,
@@ -1313,13 +1553,13 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     toggleLoopRegion,
     clearLoopRegion,
     syncDeckBpm,
-    toggleChannelMute,
+    toggleDeckEq,
+    resetDeckEq,
     autoCrossfadeTo,
     playRandomFromList,
     evictTrack,
+    updateSettings,
     playDjFx,
-    startRecording,
-    stopRecording,
-    clearRecording,
+    updateDeckEq: toggleDeckEq,
   };
 }

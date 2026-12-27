@@ -4,12 +4,22 @@ import { estimateBpmFromSamples } from './bpmDetector';
 import { computeBlobAudioHash } from './dedupe';
 import { smartClassifyAudio } from './smartClassify';
 import { computeWaveformFromSamples } from './synthSamples';
+import { transcodeToBrowserAudio } from './browserAudioDecoder';
 
 const AUDIO_EXTENSIONS = /\.(mp3|wav|ogg|m4a|aac|flac|webm|opus)$/i;
+const MEDIA_FILE_EXTENSIONS = /\.(mp3|wav|wave|ogg|oga|m4a|m4b|m4p|mp4|aac|adts|flac|webm|opus|aif|aiff|aifc|ape|wv|wma|asf|ac3|dts|amr|awb|caf|au|snd|mid|midi|mka|mkv|mp2|mpga|oga|ra|ram|voc|3gp|3g2|mov|avi|wmv|m4v|mpeg|mpg|flv)$/i;
+
+function isAppleDoubleArtifact(file: File): boolean {
+  const path = (file.webkitRelativePath || file.name).replace(/\\/g, '/');
+  const parts = path.split('/');
+  const baseName = parts[parts.length - 1] ?? '';
+  return parts.includes('__MACOSX') || baseName.startsWith('._') || baseName === '.DS_Store';
+}
 
 export function isSupportedAudioFile(file: File): boolean {
-  if (file.type && file.type.startsWith('audio/')) return true;
-  return AUDIO_EXTENSIONS.test(file.name);
+  if (isAppleDoubleArtifact(file)) return false;
+  if (file.type?.startsWith('audio/') || file.type?.startsWith('video/')) return true;
+  return MEDIA_FILE_EXTENSIONS.test(file.name);
 }
 
 function readEntryFiles(entry: FileSystemEntry): Promise<File[]> {
@@ -69,7 +79,7 @@ export async function extractFilesFromDataTransfer(dt: DataTransfer): Promise<Fi
   return Array.from(dt.files).filter(isSupportedAudioFile);
 }
 
-function getDurationViaAudioElement(file: File): Promise<number> {
+function getDurationViaAudioElement(file: Blob): Promise<number> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();
@@ -103,7 +113,7 @@ function getDurationViaAudioElement(file: File): Promise<number> {
   });
 }
 
-export async function analyzeAudioFile(file: File): Promise<{
+export async function analyzeAudioFile(file: Blob): Promise<{
   duration: number;
   waveform: number[];
   bpm?: number;
@@ -150,9 +160,25 @@ export async function buildTrackFromFile(
   file: File,
   override?: ImportOverride
 ): Promise<{ track: SoundTrack; blob: Blob }> {
+  if (isAppleDoubleArtifact(file)) {
+    throw new Error(`Skipped macOS metadata file "${file.name}"; it is not an audio track.`);
+  }
   const guessed = guessMetadataFromFilename(file.name);
-  const { duration, waveform, bpm } = await analyzeAudioFile(file);
-  const audioHash = await computeBlobAudioHash(file).catch(() => undefined);
+  let audioBlob: Blob = file;
+  let audioFileName = file.name;
+  let analysis = await analyzeAudioFile(audioBlob);
+  if (analysis.duration <= 0) {
+    audioBlob = await transcodeToBrowserAudio(file, file.name);
+    audioFileName = `${file.name.replace(/\.[^.]+$/, '')}.mp3`;
+    analysis = await analyzeAudioFile(audioBlob);
+  }
+  const { duration, waveform, bpm } = analysis;
+  if (duration <= 0) {
+    throw new Error(
+      `The browser could not read "${file.name}". The audio may be damaged or use an unsupported codec; convert it to MP3, WAV, M4A, AAC, or OGG and import it again.`
+    );
+  }
+  const audioHash = await computeBlobAudioHash(audioBlob).catch(() => undefined);
   const smart = smartClassifyAudio(guessed.cleanName || file.name, duration);
 
   const category = override?.category ?? smart.category;
@@ -175,15 +201,15 @@ export async function buildTrackFromFile(
     isFavorite: false,
     isSample: false,
     color,
-    fileName: file.name,
-    mimeType: file.type || 'audio/mpeg',
-    sizeBytes: file.size,
+    fileName: audioFileName,
+    mimeType: audioBlob.type || file.type || undefined,
+    sizeBytes: audioBlob.size,
     audioHash,
     playCount: 0,
     createdAt: Date.now(),
   };
 
-  return { track, blob: file };
+  return { track, blob: audioBlob };
 }
 
 export function formatDuration(seconds: number): string {
