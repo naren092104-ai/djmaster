@@ -86,8 +86,38 @@ export async function saveTrackFolder(folder: TrackFolder): Promise<void> {
 
 export async function deleteTrackFolder(folderId: string): Promise<void> {
   const db = await openDB();
-  const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+  const tx = db.transaction([STORE_TRACKS, STORE_FOLDERS], 'readwrite');
+  const trackStore = tx.objectStore(STORE_TRACKS);
+  const tracks = await reqToPromise(trackStore.getAll());
+
+  for (const track of tracks as SoundTrack[]) {
+    if (track.folderId === folderId) {
+      const updated = { ...track };
+      delete updated.folderId;
+      trackStore.put(updated);
+    }
+  }
+
   tx.objectStore(STORE_FOLDERS).delete(folderId);
+  await txDone(tx);
+}
+
+export async function clearTrackFolders(folderIds: string[]): Promise<void> {
+  const db = await openDB();
+  const tx = db.transaction([STORE_TRACKS, STORE_FOLDERS], 'readwrite');
+  const trackStore = tx.objectStore(STORE_TRACKS);
+  const folderStore = tx.objectStore(STORE_FOLDERS);
+  const tracks = await reqToPromise(trackStore.getAll());
+
+  for (const track of tracks as SoundTrack[]) {
+    if (track.folderId && folderIds.includes(track.folderId)) {
+      const updated = { ...track };
+      delete updated.folderId;
+      trackStore.put(updated);
+    }
+  }
+
+  for (const folderId of folderIds) folderStore.delete(folderId);
   await txDone(tx);
 }
 

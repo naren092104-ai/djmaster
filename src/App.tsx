@@ -21,6 +21,7 @@ import {
   saveTrack,
   saveTrackFolder,
   TrackBackupEntry,
+  clearTrackFolders,
 } from './utils/db';
 import { bestWaveformCorrelation } from './utils/dedupe';
 
@@ -287,40 +288,35 @@ export default function App() {
 
   const handleDeleteFolder = useCallback(
     async (folderId: string) => {
-      const affected = tracks.filter((track) => track.folderId === folderId);
-      const unfiled = affected.map((track) => {
-        const updated = { ...track };
-        delete updated.folderId;
-        return updated;
-      });
-      for (const track of unfiled) await saveTrack(track);
+      const affectedCount = tracks.filter((track) => track.folderId === folderId).length;
       await deleteTrackFolder(folderId);
       setTracks((prev) =>
-        prev.map((track) => unfiled.find((updated) => updated.id === track.id) ?? track)
+        prev.map((track) => {
+          if (track.folderId !== folderId) return track;
+          const { folderId: _folderId, ...trackWithoutFolder } = track;
+          return trackWithoutFolder;
+        })
       );
       setFolders((prev) => prev.filter((folder) => folder.id !== folderId));
-      showToast(`Folder deleted. ${unfiled.length} audio file(s) remain in All Audio.`);
+      showToast(`Folder deleted. ${affectedCount} audio file(s) remain in All Audio.`);
     },
     [showToast, tracks]
   );
 
   const handleClearFolders = useCallback(async () => {
     if (folders.length === 0) return;
-    const folderIds = new Set(folders.map((folder) => folder.id));
-    const unfiled = tracks
-      .filter((track) => track.folderId && folderIds.has(track.folderId))
-      .map((track) => {
-        const updated = { ...track };
-        delete updated.folderId;
-        return updated;
-      });
-    for (const track of unfiled) await saveTrack(track);
-    for (const folder of folders) await deleteTrackFolder(folder.id);
+    const folderIds = folders.map((folder) => folder.id);
+    const affectedCount = tracks.filter((track) => track.folderId && folderIds.includes(track.folderId)).length;
+    await clearTrackFolders(folderIds);
     setTracks((prev) =>
-      prev.map((track) => unfiled.find((updated) => updated.id === track.id) ?? track)
+      prev.map((track) => {
+        if (!track.folderId || !folderIds.includes(track.folderId)) return track;
+        const { folderId: _folderId, ...trackWithoutFolder } = track;
+        return trackWithoutFolder;
+      })
     );
     setFolders([]);
-    showToast(`Removed ${folders.length} folder(s). Audio files remain in All Audio.`);
+    showToast(`Removed ${folders.length} folder(s). ${affectedCount} audio file(s) remain in All Audio.`);
   }, [folders, showToast, tracks]);
 
   const handleMoveTrackToFolder = useCallback(

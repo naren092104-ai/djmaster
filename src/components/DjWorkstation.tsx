@@ -963,6 +963,16 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   const [levels, setLevels] = useState({ bgm: 0, dialogue: 0, master: 0 });
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [visibleTrackLimit, setVisibleTrackLimit] = useState(200);
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearchQuery(searchQuery), 180);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setVisibleTrackLimit(200);
+  }, [debouncedSearchQuery, selectedFolderId, tracks]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -1266,7 +1276,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   }, []);
 
   const filteredTracks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     return tracks
       .filter((t) => {
         if (selectedFolderId !== ALL_FOLDER_ID && t.folderId !== selectedFolderId) {
@@ -1282,7 +1292,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [searchQuery, selectedFolderId, tracks]);
+  }, [debouncedSearchQuery, selectedFolderId, tracks]);
 
   const visibleFilteredTracks = useMemo(
     () => filteredTracks.slice(0, visibleTrackLimit),
@@ -1534,7 +1544,17 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       )}
 
       {/* Internally Scrollable Track Table */}
-      <div className="flex-1 overflow-x-auto overflow-y-auto">
+      <div
+        className="flex-1 overflow-x-auto overflow-y-auto"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 320) {
+            setVisibleTrackLimit((limit) =>
+              limit < filteredTracks.length ? Math.min(filteredTracks.length, limit + 200) : limit
+            );
+          }
+        }}
+      >
         {loading ? (
           <div className="flex h-32 items-center justify-center font-mono text-xs text-white/40">
             Loading offline audio library...
@@ -1590,7 +1610,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.04] text-[14px]">
-              {filteredTracks.map((t) => {
+              {visibleFilteredTracks.map((t) => {
                 const onA = bgmState.trackId === t.id;
                 const onB = dialogueState.trackId === t.id;
                 const isPreviewing = previewTrackId === t.id;
@@ -1844,7 +1864,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
               <RotateCcw className="h-2.5 w-2.5" />
               FLAT EQ
             </button>
-            <span className="font-mono text-[9px] font-extrabold tracking-widest text-amber-400">
+            <span className="font-mono text-[9px] font-extrabold tracking-wider text-amber-400">
               CH B
             </span>
           </div>

@@ -721,6 +721,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         return;
       }
 
+      ensureAudioGraph();
       const url = await resolveBlobUrl(track);
       if (!url) {
         onError?.(`Audio file for "${track.name}" is missing from local storage.`);
@@ -804,6 +805,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         stopPreview();
         return;
       }
+      ensureAudioGraph();
       const url = await resolveBlobUrl(track);
       if (!url) {
         onError?.(`Audio file for "${track.name}" is missing from local storage.`);
@@ -825,7 +827,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         onError?.(`Could not preview "${track.name}".`);
       }
     },
-    [onError, resolveBlobUrl, stopPreview]
+    [ensureAudioGraph, onError, resolveBlobUrl, stopPreview]
   );
 
   // Restore last loaded Deck A & Deck B tracks once after IndexedDB finishes loading
@@ -1259,6 +1261,18 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     !dialogueState.muted &&
     !settings.masterMuted &&
     bgmState.status === 'playing';
+
+  useEffect(() => {
+    const unlockAudio = () => {
+      ensureAudioGraph();
+    };
+    window.addEventListener('pointerdown', unlockAudio, { once: true });
+    window.addEventListener('keydown', unlockAudio, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+  }, [ensureAudioGraph]);
 
   return {
     settings,
