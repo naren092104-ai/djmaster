@@ -1,0 +1,1280 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AudioChannel,
+  ChannelPlaybackState,
+  DeckEqSettings,
+  DeckFxSettings,
+  DeckLoopRegion,
+  SoundSettings,
+  SoundTrack,
+} from '../types/sound';
+import { getBlobOrRegenerateSample } from '../utils/db';
+import { DjFxId, getSharedAudioContext, triggerDjFx } from '../utils/djFx';
+
+const SETTINGS_KEY = 'tamil_sound_box_settings_v3';
+const LOADED_DECKS_KEY = 'dj_master_loaded_decks_v1';
+
+export const DEFAULT_EQ: DeckEqSettings = {
+  low: 0,
+  mid: 0,
+  high: 0,
+  filter: 0,
+  gain: 1,
+};
+
+export const DEFAULT_FX: DeckFxSettings = {
+  echo: false,
+  reverb: false,
+};
+
+const EMPTY_LOOP: DeckLoopRegion = {
+  start: null,
+  end: null,
+  active: false,
+};
+
+const DEFAULT_SETTINGS: SoundSettings = {
+  masterVolume: 0.9,
+  masterMuted: false,
+  bgmVolume: 0.9,
+  dialogueVolume: 1.0,
+  bgmLoop: false,
+  dialogueLoop: false,
+  duckBgmOnDialogue: false,
+  soloMode: false,
+  crossfader: 0,
+  bgmRate: 1,
+  dialogueRate: 1,
+  bgmEq: { ...DEFAULT_EQ },
+  dialogueEq: { ...DEFAULT_EQ },
+  bgmFx: { ...DEFAULT_FX },
+  dialogueFx: { ...DEFAULT_FX },
+  headphoneCue: null,
+};
+
+function loadSettings(): SoundSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      bgmEq: { ...DEFAULT_EQ, ...(parsed.bgmEq ?? {}) },
+      dialogueEq: { ...DEFAULT_EQ, ...(parsed.dialogueEq ?? {}) },
+      bgmFx: { ...DEFAULT_FX, ...(parsed.bgmFx ?? {}) },
+      dialogueFx: { ...DEFAULT_FX, ...(parsed.dialogueFx ?? {}) },
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function clamp(v: number, min = 0, max = 1): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function makeEmptyChannel(volume: number, loop = false): ChannelPlaybackState {
+  return {
+    trackId: null,
+    status: 'idle',
+    currentTime: 0,
+    duration: 0,
+    volume,
+    muted: false,
+    loop,
+  };
+}
+
+interface DeckAudioGraph {
+  source: MediaElementAudioSourceNode;
+  trim: GainNode;
+  low: BiquadFilterNode;
+  mid: BiquadFilterNode;
+  high: BiquadFilterNode;
+  sweep: BiquadFilterNode;
+  echoSend: GainNode;
+  reverbSend: GainNode;
+  gain: GainNode;
+  analyser: AnalyserNode;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+interface MasterAudioGraph {
+  ctx: AudioContext;
+  bgm: DeckAudioGraph;
+  dialogue: DeckAudioGraph;
+  masterGain: GainNode;
+  masterAnalyser: AnalyserNode;
+  masterData: Uint8Array<ArrayBuffer>;
+  recordDest: MediaStreamAudioDestinationNode | null;
+}
+
+function createReverbImpulse(ctx: AudioContext, seconds = 1.9, decay = 2.6): AudioBuffer {
+  const len = Math.floor(ctx.sampleRate * seconds);
+  const impulse = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+  }
+  return impulse;
+}
+
+function createDeckGraph(
+  ctx: AudioContext,
+  el: HTMLAudioElement,
+  destination: AudioNode
+): DeckAudioGraph {
+  const source = ctx.createMediaElementSource(el);
+  const trim = ctx.createGain();
+  trim.gain.value = 1;
+
+  const low = ctx.createBiquadFilter();
+  low.type = 'lowshelf';
+  low.frequency.value = 250;
+
+  const mid = ctx.createBiquadFilter();
+  mid.type = 'peaking';
+  mid.frequency.value = 1200;
+  mid.Q.value = 1.1;
+
+  const high = ctx.createBiquadFilter();
+  high.type = 'highshelf';
+  high.frequency.value = 4000;
+
+  const sweep = ctx.createBiquadFilter();
+  sweep.type = 'lowpass';
+  sweep.frequency.value = 20000;
+  sweep.Q.value = 0.7;
+
+  // Channel FX: Stereo-feel Dub Echo + Club Reverb sends
+  const echoSend = ctx.createGain();
+  echoSend.gain.value = 0;
+  const echoDelay = ctx.createDelay(1.0);
+  echoDelay.delayTime.value = 0.28;
+  const echoFb = ctx.createGain();
+  echoFb.gain.value = 0.48;
+  const echoLp = ctx.createBiquadFilter();
+  echoLp.type = 'lowpass';
+  echoLp.frequency.value = 3200;
+
+  const reverbSend = ctx.createGain();
+  reverbSend.gain.value = 0;
+  const convolver = ctx.createConvolver();
+  convolver.buffer = createReverbImpulse(ctx, 1.8, 2.5);
+  const reverbWet = ctx.createGain();
+  reverbWet.gain.value = 0.45;
+
+  const gain = ctx.createGain();
+  gain.gain.value = 1;
+
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.78;
+  const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+
+  // Main dry chain
+  source.connect(trim);
+  trim.connect(low);
+  low.connect(mid);
+  mid.connect(high);
+  high.connect(sweep);
+  sweep.connect(gain);
+
+  // Echo send parallel path
+  sweep.connect(echoSend);
+  echoSend.connect(echoDelay);
+  echoDelay.connect(echoLp);
+  echoLp.connect(echoFb);
+  echoFb.connect(echoDelay);
+  echoLp.connect(gain);
+
+  // Reverb send parallel path
+  sweep.connect(reverbSend);
+  reverbSend.connect(convolver);
+  convolver.connect(reverbWet);
+  reverbWet.connect(gain);
+
+  gain.connect(analyser);
+  analyser.connect(destination);
+
+  return { source, trim, low, mid, high, sweep, echoSend, reverbSend, gain, analyser, data };
+}
+
+function applyEqToGraph(
+  graph: DeckAudioGraph,
+  eq: DeckEqSettings,
+  fx: DeckFxSettings,
+  now: number
+) {
+  graph.trim.gain.setTargetAtTime(Math.max(0.25, Math.min(2.0, eq.gain ?? 1)), now, 0.02);
+  graph.low.gain.setTargetAtTime(Math.max(-12, Math.min(12, eq.low)), now, 0.02);
+  graph.mid.gain.setTargetAtTime(Math.max(-12, Math.min(12, eq.mid)), now, 0.02);
+  graph.high.gain.setTargetAtTime(Math.max(-12, Math.min(12, eq.high)), now, 0.02);
+  graph.echoSend.gain.setTargetAtTime(fx.echo ? 0.42 : 0, now, 0.03);
+  graph.reverbSend.gain.setTargetAtTime(fx.reverb ? 0.55 : 0, now, 0.03);
+
+  const f = Math.max(-1, Math.min(1, eq.filter));
+  if (Math.abs(f) < 0.04) {
+    graph.sweep.type = 'lowpass';
+    graph.sweep.frequency.setTargetAtTime(20000, now, 0.02);
+    graph.sweep.Q.setTargetAtTime(0.7, now, 0.02);
+  } else if (f < 0) {
+    const norm = 1 + f;
+    const freq = 180 * Math.pow(18000 / 180, norm * norm);
+    graph.sweep.type = 'lowpass';
+    graph.sweep.frequency.setTargetAtTime(freq, now, 0.02);
+    graph.sweep.Q.setTargetAtTime(1.6, now, 0.02);
+  } else {
+    const freq = 60 * Math.pow(4800 / 60, f * f);
+    graph.sweep.type = 'highpass';
+    graph.sweep.frequency.setTargetAtTime(freq, now, 0.02);
+    graph.sweep.Q.setTargetAtTime(1.6, now, 0.02);
+  }
+}
+
+function computeRmsLevel(analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>): number {
+  analyser.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = (buf[i] - 128) / 128;
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / buf.length);
+  return Math.min(1, rms * 2.4);
+}
+
+export interface UseSoundEngineOptions {
+  tracks: SoundTrack[];
+  onTrackPlayed: (trackId: string) => void;
+  onError?: (message: string) => void;
+}
+
+export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngineOptions) {
+  const [settings, setSettings] = useState<SoundSettings>(loadSettings);
+  const [bgmState, setBgmState] = useState<ChannelPlaybackState>(() =>
+    makeEmptyChannel(loadSettings().bgmVolume, loadSettings().bgmLoop)
+  );
+  const [dialogueState, setDialogueState] = useState<ChannelPlaybackState>(() =>
+    makeEmptyChannel(loadSettings().dialogueVolume, loadSettings().dialogueLoop)
+  );
+  const [cuePoints, setCuePoints] = useState<{ bgm: number | null; dialogue: number | null }>({
+    bgm: null,
+    dialogue: null,
+  });
+  const [hotCues, setHotCues] = useState<{
+    bgm: Array<number | null>;
+    dialogue: Array<number | null>;
+  }>({
+    bgm: [null, null, null, null],
+    dialogue: [null, null, null, null],
+  });
+  const [loopRegions, setLoopRegions] = useState<{
+    bgm: DeckLoopRegion;
+    dialogue: DeckLoopRegion;
+  }>({
+    bgm: { ...EMPTY_LOOP },
+    dialogue: { ...EMPTY_LOOP },
+  });
+  const [lastActiveChannel, setLastActiveChannel] = useState<AudioChannel>('bgm');
+
+  // Independent track browser preview player (never overwrites Deck A or Deck B)
+  const [previewTrackId, setPreviewTrackId] = useState<string | null>(null);
+
+  // Mix Recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [lastRecordingUrl, setLastRecordingUrl] = useState<string | null>(null);
+  const [isAutoFading, setIsAutoFading] = useState(false);
+
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dialogueAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewTrackIdRef = useRef<string | null>(null);
+  const decksRestoredRef = useRef(false);
+  const graphRef = useRef<MasterAudioGraph | null>(null);
+  const urlCacheRef = useRef<Map<string, string>>(new Map());
+  const tracksRef = useRef<SoundTrack[]>(tracks);
+  const settingsRef = useRef<SoundSettings>(settings);
+  const bgmStateRef = useRef<ChannelPlaybackState>(bgmState);
+  const dialogueStateRef = useRef<ChannelPlaybackState>(dialogueState);
+  const cuePointsRef = useRef(cuePoints);
+  const hotCuesRef = useRef(hotCues);
+  const loopRegionsRef = useRef(loopRegions);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const fadeRafRef = useRef<number | null>(null);
+  const lastRecordingUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore storage errors
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    bgmStateRef.current = bgmState;
+  }, [bgmState]);
+
+  useEffect(() => {
+    dialogueStateRef.current = dialogueState;
+  }, [dialogueState]);
+
+  useEffect(() => {
+    cuePointsRef.current = cuePoints;
+  }, [cuePoints]);
+
+  useEffect(() => {
+    hotCuesRef.current = hotCues;
+  }, [hotCues]);
+
+  useEffect(() => {
+    loopRegionsRef.current = loopRegions;
+  }, [loopRegions]);
+
+  useEffect(() => {
+    lastRecordingUrlRef.current = lastRecordingUrl;
+  }, [lastRecordingUrl]);
+
+  useEffect(() => {
+    previewTrackIdRef.current = previewTrackId;
+  }, [previewTrackId]);
+
+  useEffect(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.volume = settings.masterMuted ? 0 : clamp(settings.masterVolume);
+    }
+  }, [settings.masterMuted, settings.masterVolume]);
+
+  const ensureAudioGraph = useCallback((): MasterAudioGraph | null => {
+    if (graphRef.current) {
+      if (graphRef.current.ctx.state === 'suspended') {
+        graphRef.current.ctx.resume().catch(() => {});
+      }
+      return graphRef.current;
+    }
+
+    const bgmEl = bgmAudioRef.current;
+    const dlgEl = dialogueAudioRef.current;
+    if (!bgmEl || !dlgEl) return null;
+
+    const ctx = getSharedAudioContext();
+    if (!ctx) return null;
+
+    try {
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = 1;
+
+      const masterAnalyser = ctx.createAnalyser();
+      masterAnalyser.fftSize = 256;
+      masterAnalyser.smoothingTimeConstant = 0.78;
+      const masterData = new Uint8Array(new ArrayBuffer(masterAnalyser.frequencyBinCount));
+
+      masterGain.connect(masterAnalyser);
+      masterAnalyser.connect(ctx.destination);
+
+      let recordDest: MediaStreamAudioDestinationNode | null = null;
+      if (typeof ctx.createMediaStreamDestination === 'function') {
+        recordDest = ctx.createMediaStreamDestination();
+        masterGain.connect(recordDest);
+      }
+
+      const bgm = createDeckGraph(ctx, bgmEl, masterGain);
+      const dialogue = createDeckGraph(ctx, dlgEl, masterGain);
+
+      // Once routed through Web Audio, keep HTMLAudioElement volumes at 1.0
+      bgmEl.volume = 1;
+      dlgEl.volume = 1;
+
+      graphRef.current = {
+        ctx,
+        bgm,
+        dialogue,
+        masterGain,
+        masterAnalyser,
+        masterData,
+        recordDest,
+      };
+      return graphRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const applyMixParams = useCallback(() => {
+    const s = settingsRef.current;
+    const bState = bgmStateRef.current;
+    const dState = dialogueStateRef.current;
+
+    // Equal-power / DJ blender crossfader: -1 => A=1,B=0; 0 => A=1,B=1; +1 => A=0,B=1
+    const cf = Math.max(-1, Math.min(1, s.crossfader ?? 0));
+    const gainA = cf <= 0 ? 1 : Math.max(0, 1 - cf);
+    const gainB = cf >= 0 ? 1 : Math.max(0, 1 + cf);
+
+    const dialoguePlaying =
+      dState.status === 'playing' && !dState.muted && !s.masterMuted && gainB > 0.05;
+    const duckFactor = s.duckBgmOnDialogue && dialoguePlaying ? 0.3 : 1;
+
+    const bgmTrack = tracksRef.current.find((t) => t.id === bState.trackId);
+    const dlgTrack = tracksRef.current.find((t) => t.id === dState.trackId);
+    const bgmTrackVol = bgmTrack ? bgmTrack.volume : 1;
+    const dlgTrackVol = dlgTrack ? dlgTrack.volume : 1;
+
+    const bgmEffective =
+      s.masterMuted || bState.muted ? 0 : clamp(s.bgmVolume * bgmTrackVol * gainA * duckFactor);
+    const dlgEffective =
+      s.masterMuted || dState.muted ? 0 : clamp(s.dialogueVolume * dlgTrackVol * gainB);
+    const masterEffective = s.masterMuted ? 0 : clamp(s.masterVolume);
+
+    const graph = graphRef.current;
+    if (graph) {
+      const now = graph.ctx.currentTime;
+      graph.masterGain.gain.setTargetAtTime(masterEffective, now, 0.018);
+      graph.bgm.gain.gain.setTargetAtTime(bgmEffective, now, 0.018);
+      graph.dialogue.gain.gain.setTargetAtTime(dlgEffective, now, 0.018);
+      applyEqToGraph(graph.bgm, s.bgmEq ?? DEFAULT_EQ, s.bgmFx ?? DEFAULT_FX, now);
+      applyEqToGraph(graph.dialogue, s.dialogueEq ?? DEFAULT_EQ, s.dialogueFx ?? DEFAULT_FX, now);
+    }
+
+    if (bgmAudioRef.current) {
+      if (!graph) {
+        bgmAudioRef.current.volume = clamp(masterEffective * bgmEffective);
+      }
+      bgmAudioRef.current.loop = s.bgmLoop;
+      bgmAudioRef.current.playbackRate = Math.max(0.5, Math.min(1.75, s.bgmRate ?? 1));
+    }
+
+    if (dialogueAudioRef.current) {
+      if (!graph) {
+        dialogueAudioRef.current.volume = clamp(masterEffective * dlgEffective);
+      }
+      dialogueAudioRef.current.loop = s.dialogueLoop;
+      dialogueAudioRef.current.playbackRate = Math.max(0.5, Math.min(1.75, s.dialogueRate ?? 1));
+    }
+  }, []);
+
+  useEffect(() => {
+    applyMixParams();
+  }, [
+    settings,
+    bgmState.status,
+    bgmState.muted,
+    bgmState.trackId,
+    dialogueState.status,
+    dialogueState.muted,
+    dialogueState.trackId,
+    tracks,
+    applyMixParams,
+  ]);
+
+  // Initialize HTMLAudioElements once
+  useEffect(() => {
+    const bgmEl = new Audio();
+    const dlgEl = new Audio();
+    const prevEl = new Audio();
+    bgmEl.crossOrigin = 'anonymous';
+    dlgEl.crossOrigin = 'anonymous';
+    prevEl.crossOrigin = 'anonymous';
+    bgmEl.preload = 'auto';
+    dlgEl.preload = 'auto';
+    prevEl.preload = 'auto';
+    prevEl.loop = false;
+    bgmAudioRef.current = bgmEl;
+    dialogueAudioRef.current = dlgEl;
+    previewAudioRef.current = prevEl;
+
+    prevEl.onended = () => {
+      setPreviewTrackId(null);
+    };
+    prevEl.onerror = () => {
+      setPreviewTrackId(null);
+    };
+
+    const bindEvents = (channel: AudioChannel, el: HTMLAudioElement) => {
+      const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+
+      el.onloadedmetadata = () => {
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          setState((prev) => ({ ...prev, duration: el.duration }));
+        }
+      };
+
+      el.onended = () => {
+        // Keep the loaded track intact and visibly parked at the end unless Loop is enabled
+        setState((prev) => ({
+          ...prev,
+          status: 'idle',
+          currentTime:
+            Number.isFinite(el.duration) && el.duration > 0 ? el.duration : prev.duration,
+        }));
+      };
+
+      el.onerror = () => {
+        setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+      };
+    };
+
+    bindEvents('bgm', bgmEl);
+    bindEvents('dialogue', dlgEl);
+
+    const cache = urlCacheRef.current;
+    return () => {
+      if (fadeRafRef.current !== null) cancelAnimationFrame(fadeRafRef.current);
+      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      if (lastRecordingUrlRef.current) {
+        URL.revokeObjectURL(lastRecordingUrlRef.current);
+      }
+      bgmEl.pause();
+      dlgEl.pause();
+      prevEl.pause();
+      bgmEl.src = '';
+      dlgEl.src = '';
+      prevEl.src = '';
+      cache.forEach((url) => URL.revokeObjectURL(url));
+      cache.clear();
+    };
+  }, []);
+
+  // Smooth RAF progress updates while either deck is playing
+  useEffect(() => {
+    if (bgmState.status !== 'playing' && dialogueState.status !== 'playing') {
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      if (bgmStateRef.current.status === 'playing' && bgmAudioRef.current) {
+        const lr = loopRegionsRef.current.bgm;
+        if (lr.active && lr.start !== null && lr.end !== null && lr.end > lr.start + 0.1) {
+          if (bgmAudioRef.current.currentTime >= lr.end) {
+            bgmAudioRef.current.currentTime = lr.start;
+          }
+        }
+        const ct = bgmAudioRef.current.currentTime;
+        const dur = Number.isFinite(bgmAudioRef.current.duration)
+          ? bgmAudioRef.current.duration
+          : bgmStateRef.current.duration;
+        setBgmState((prev) =>
+          prev.status === 'playing'
+            ? { ...prev, currentTime: ct, duration: dur > 0 ? dur : prev.duration }
+            : prev
+        );
+      }
+      if (dialogueStateRef.current.status === 'playing' && dialogueAudioRef.current) {
+        const lr = loopRegionsRef.current.dialogue;
+        if (lr.active && lr.start !== null && lr.end !== null && lr.end > lr.start + 0.1) {
+          if (dialogueAudioRef.current.currentTime >= lr.end) {
+            dialogueAudioRef.current.currentTime = lr.start;
+          }
+        }
+        const ct = dialogueAudioRef.current.currentTime;
+        const dur = Number.isFinite(dialogueAudioRef.current.duration)
+          ? dialogueAudioRef.current.duration
+          : dialogueStateRef.current.duration;
+        setDialogueState((prev) =>
+          prev.status === 'playing'
+            ? { ...prev, currentTime: ct, duration: dur > 0 ? dur : prev.duration }
+            : prev
+        );
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [bgmState.status, dialogueState.status]);
+
+  const getLevels = useCallback((): { bgm: number; dialogue: number; master: number } => {
+    const graph = graphRef.current;
+    if (!graph) {
+      return { bgm: 0, dialogue: 0, master: 0 };
+    }
+    return {
+      bgm: computeRmsLevel(graph.bgm.analyser, graph.bgm.data),
+      dialogue: computeRmsLevel(graph.dialogue.analyser, graph.dialogue.data),
+      master: computeRmsLevel(graph.masterAnalyser, graph.masterData),
+    };
+  }, []);
+
+  const stopChannel = useCallback((channel: AudioChannel) => {
+    const el = channel === 'bgm' ? bgmAudioRef.current : dialogueAudioRef.current;
+    const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+    if (el) {
+      el.pause();
+      try {
+        el.currentTime = 0;
+      } catch {
+        // ignore seek error when no source loaded
+      }
+    }
+    setState((prev) => ({
+      ...prev,
+      status: 'idle',
+      currentTime: 0,
+    }));
+  }, []);
+
+  const stopPreview = useCallback(() => {
+    const el = previewAudioRef.current;
+    if (el) {
+      el.pause();
+      try {
+        el.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
+    setPreviewTrackId(null);
+  }, []);
+
+  const stopAll = useCallback(() => {
+    stopChannel('bgm');
+    stopChannel('dialogue');
+    stopPreview();
+  }, [stopChannel, stopPreview]);
+
+  const resolveBlobUrl = useCallback(async (track: SoundTrack): Promise<string | null> => {
+    const cached = urlCacheRef.current.get(track.id);
+    if (cached) return cached;
+
+    const blob = await getBlobOrRegenerateSample(track);
+    if (!blob) return null;
+
+    const url = URL.createObjectURL(blob);
+    urlCacheRef.current.set(track.id, url);
+    return url;
+  }, []);
+
+  const loadTrackToDeck = useCallback(
+    async (
+      channel: AudioChannel,
+      track: SoundTrack,
+      options?: { autoPlay?: boolean; toggleIfPlaying?: boolean; restartIfPaused?: boolean }
+    ) => {
+      const el = channel === 'bgm' ? bgmAudioRef.current : dialogueAudioRef.current;
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+      if (!el) return;
+
+      const autoPlay = options?.autoPlay !== false;
+      const isSameTrack = stateRef.current.trackId === track.id;
+
+      if (
+        autoPlay &&
+        isSameTrack &&
+        stateRef.current.status === 'playing' &&
+        options?.toggleIfPlaying
+      ) {
+        stopChannel(channel);
+        return;
+      }
+
+      if (
+        autoPlay &&
+        isSameTrack &&
+        stateRef.current.status === 'paused' &&
+        !options?.restartIfPaused
+      ) {
+        ensureAudioGraph();
+        if (settingsRef.current.soloMode) {
+          stopChannel(channel === 'bgm' ? 'dialogue' : 'bgm');
+        }
+        try {
+          await el.play();
+          setState((prev) => ({ ...prev, status: 'playing' }));
+          setLastActiveChannel(channel);
+          applyMixParams();
+        } catch {
+          onError?.(`Could not resume "${track.name}".`);
+        }
+        return;
+      }
+
+      const url = await resolveBlobUrl(track);
+      if (!url) {
+        onError?.(`Audio file for "${track.name}" is missing from local storage.`);
+        return;
+      }
+
+      if (autoPlay && settingsRef.current.soloMode) {
+        stopChannel(channel === 'bgm' ? 'dialogue' : 'bgm');
+      }
+
+      el.pause();
+      if (el.src !== url) {
+        el.src = url;
+      }
+      el.currentTime = 0;
+      el.loop = channel === 'bgm' ? settingsRef.current.bgmLoop : settingsRef.current.dialogueLoop;
+
+      if (!isSameTrack) {
+        setCuePoints((prev) => ({ ...prev, [channel]: null }));
+        setHotCues((prev) => ({ ...prev, [channel]: [null, null, null, null] }));
+        setLoopRegions((prev) => ({ ...prev, [channel]: { ...EMPTY_LOOP } }));
+      }
+
+      // Persist loaded track so refreshing never clears a user's loaded decks
+      try {
+        const nextLoaded = {
+          bgm: channel === 'bgm' ? track.id : bgmStateRef.current.trackId,
+          dialogue: channel === 'dialogue' ? track.id : dialogueStateRef.current.trackId,
+        };
+        localStorage.setItem(LOADED_DECKS_KEY, JSON.stringify(nextLoaded));
+      } catch {
+        // ignore storage errors
+      }
+
+      setState((prev) => ({
+        ...prev,
+        trackId: track.id,
+        status: autoPlay ? 'playing' : 'paused',
+        currentTime: 0,
+        duration: track.duration || prev.duration,
+      }));
+
+      if (!autoPlay) {
+        applyMixParams();
+        return;
+      }
+
+      ensureAudioGraph();
+      applyMixParams();
+      setLastActiveChannel(channel);
+
+      try {
+        await el.play();
+        applyMixParams();
+        onTrackPlayed(track.id);
+      } catch {
+        setState((prev) => ({ ...prev, status: 'idle', currentTime: 0 }));
+        onError?.(
+          `Browser blocked playback for "${track.name}". Click once on the page and try again.`
+        );
+      }
+    },
+    [applyMixParams, ensureAudioGraph, onError, onTrackPlayed, resolveBlobUrl, stopChannel]
+  );
+
+  const togglePreviewTrack = useCallback(
+    async (track: SoundTrack) => {
+      const el = previewAudioRef.current;
+      if (!el) return;
+      if (previewTrackIdRef.current === track.id) {
+        stopPreview();
+        return;
+      }
+      const url = await resolveBlobUrl(track);
+      if (!url) {
+        onError?.(`Audio file for "${track.name}" is missing from local storage.`);
+        return;
+      }
+      el.pause();
+      if (el.src !== url) el.src = url;
+      el.currentTime = 0;
+      el.loop = false;
+      el.volume = settingsRef.current.masterMuted ? 0 : clamp(settingsRef.current.masterVolume);
+      setPreviewTrackId(track.id);
+      try {
+        await el.play();
+      } catch {
+        setPreviewTrackId(null);
+        onError?.(`Could not preview "${track.name}".`);
+      }
+    },
+    [onError, resolveBlobUrl, stopPreview]
+  );
+
+  // Restore last loaded Deck A & Deck B tracks once after IndexedDB finishes loading
+  useEffect(() => {
+    if (decksRestoredRef.current || tracks.length === 0) return;
+    decksRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(LOADED_DECKS_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as { bgm?: string | null; dialogue?: string | null };
+      if (saved.bgm) {
+        const trackA = tracks.find((t) => t.id === saved.bgm);
+        if (trackA) {
+          loadTrackToDeck('bgm', trackA, { autoPlay: false });
+        }
+      }
+      if (saved.dialogue) {
+        const trackB = tracks.find((t) => t.id === saved.dialogue);
+        if (trackB) {
+          loadTrackToDeck('dialogue', trackB, { autoPlay: false });
+        }
+      }
+    } catch {
+      // ignore invalid saved state
+    }
+  }, [loadTrackToDeck, tracks]);
+
+  const playTrack = useCallback(
+    async (track: SoundTrack, options?: { toggleIfPlaying?: boolean; restartIfPaused?: boolean }) => {
+      await loadTrackToDeck(track.channel, track, {
+        autoPlay: true,
+        toggleIfPlaying: options?.toggleIfPlaying !== false,
+        restartIfPaused: options?.restartIfPaused,
+      });
+    },
+    [loadTrackToDeck]
+  );
+
+  const pauseChannel = useCallback((channel: AudioChannel) => {
+    const el = channel === 'bgm' ? bgmAudioRef.current : dialogueAudioRef.current;
+    const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+    if (!el) return;
+    el.pause();
+    setState((prev) => (prev.status === 'playing' ? { ...prev, status: 'paused' } : prev));
+  }, []);
+
+  const resumeChannel = useCallback(
+    async (channel: AudioChannel) => {
+      const el = channel === 'bgm' ? bgmAudioRef.current : dialogueAudioRef.current;
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+      if (!el || !stateRef.current.trackId) return;
+
+      if (settingsRef.current.soloMode) {
+        stopChannel(channel === 'bgm' ? 'dialogue' : 'bgm');
+      }
+
+      ensureAudioGraph();
+      applyMixParams();
+
+      try {
+        await el.play();
+        setState((prev) => ({ ...prev, status: 'playing' }));
+        setLastActiveChannel(channel);
+      } catch {
+        onError?.('Unable to resume playback.');
+      }
+    },
+    [applyMixParams, ensureAudioGraph, onError, stopChannel]
+  );
+
+  const togglePlayPauseChannel = useCallback(
+    (channel: AudioChannel) => {
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      if (stateRef.current.status === 'playing') {
+        pauseChannel(channel);
+      } else if (stateRef.current.status === 'paused') {
+        resumeChannel(channel);
+      } else if (stateRef.current.trackId) {
+        const track = tracksRef.current.find((t) => t.id === stateRef.current.trackId);
+        if (track) loadTrackToDeck(channel, track, { autoPlay: true, restartIfPaused: true });
+      }
+    },
+    [loadTrackToDeck, pauseChannel, resumeChannel]
+  );
+
+  const seekChannel = useCallback((channel: AudioChannel, seconds: number) => {
+    const el = channel === 'bgm' ? bgmAudioRef.current : dialogueAudioRef.current;
+    const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+    if (!el) return;
+    const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : seconds;
+    const safe = Math.max(0, Math.min(seconds, maxDur));
+    try {
+      el.currentTime = safe;
+    } catch {
+      // ignore if metadata not ready
+    }
+    setState((prev) => ({ ...prev, currentTime: safe }));
+  }, []);
+
+  const nudgeDeck = useCallback(
+    (channel: AudioChannel, deltaSeconds: number) => {
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      if (!stateRef.current.trackId) return;
+      seekChannel(channel, stateRef.current.currentTime + deltaSeconds);
+    },
+    [seekChannel]
+  );
+
+  const setDeckCue = useCallback((channel: AudioChannel) => {
+    const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+    if (!stateRef.current.trackId) return;
+    setCuePoints((prev) => ({ ...prev, [channel]: stateRef.current.currentTime }));
+  }, []);
+
+  const jumpToCue = useCallback(
+    async (channel: AudioChannel, playIfPaused = true) => {
+      const cue = cuePointsRef.current[channel] ?? 0;
+      seekChannel(channel, cue);
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      if (playIfPaused && stateRef.current.status !== 'playing' && stateRef.current.trackId) {
+        await resumeChannel(channel);
+      }
+    },
+    [resumeChannel, seekChannel]
+  );
+
+  const toggleChannelMute = useCallback((channel: AudioChannel) => {
+    const setState = channel === 'bgm' ? setBgmState : setDialogueState;
+    setState((prev) => ({ ...prev, muted: !prev.muted }));
+  }, []);
+
+  const toggleDeckFx = useCallback((channel: AudioChannel, fxKey: keyof DeckFxSettings) => {
+    const key = channel === 'bgm' ? 'bgmFx' : 'dialogueFx';
+    setSettings((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], [fxKey]: !prev[key][fxKey] },
+    }));
+  }, []);
+
+  const triggerHotCue = useCallback(
+    async (channel: AudioChannel, index: number) => {
+      const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+      if (!stateRef.current.trackId) return;
+      const existing = hotCuesRef.current[channel][index];
+      if (existing === null) {
+        setHotCues((prev) => {
+          const nextArr = [...prev[channel]];
+          nextArr[index] = stateRef.current.currentTime;
+          return { ...prev, [channel]: nextArr };
+        });
+      } else {
+        seekChannel(channel, existing);
+        if (stateRef.current.status !== 'playing') {
+          await resumeChannel(channel);
+        }
+      }
+    },
+    [resumeChannel, seekChannel]
+  );
+
+  const clearHotCue = useCallback((channel: AudioChannel, index: number) => {
+    setHotCues((prev) => {
+      const nextArr = [...prev[channel]];
+      nextArr[index] = null;
+      return { ...prev, [channel]: nextArr };
+    });
+  }, []);
+
+  const setLoopIn = useCallback((channel: AudioChannel) => {
+    const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+    if (!stateRef.current.trackId) return;
+    const t = stateRef.current.currentTime;
+    setLoopRegions((prev) => ({
+      ...prev,
+      [channel]: { start: t, end: null, active: false },
+    }));
+  }, []);
+
+  const setLoopOut = useCallback((channel: AudioChannel) => {
+    const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+    if (!stateRef.current.trackId) return;
+    const t = stateRef.current.currentTime;
+    setLoopRegions((prev) => {
+      const start = prev[channel].start ?? Math.max(0, t - 2);
+      if (t <= start + 0.15) return prev;
+      return {
+        ...prev,
+        [channel]: { start, end: t, active: true },
+      };
+    });
+  }, []);
+
+  const toggleLoopRegion = useCallback((channel: AudioChannel) => {
+    const stateRef = channel === 'bgm' ? bgmStateRef : dialogueStateRef;
+    if (!stateRef.current.trackId) return;
+    setLoopRegions((prev) => {
+      const curr = prev[channel];
+      if (curr.start !== null && curr.end !== null) {
+        return { ...prev, [channel]: { ...curr, active: !curr.active } };
+      }
+      // Quick auto-4-second loop around current position when no IN/OUT set yet
+      const s = Math.max(0, stateRef.current.currentTime);
+      const maxD = stateRef.current.duration || s + 4;
+      const e = Math.min(maxD, s + 4);
+      if (e - s < 0.25) return prev;
+      return { ...prev, [channel]: { start: s, end: e, active: true } };
+    });
+  }, []);
+
+  const clearLoopRegion = useCallback((channel: AudioChannel) => {
+    setLoopRegions((prev) => ({ ...prev, [channel]: { ...EMPTY_LOOP } }));
+  }, []);
+
+  const syncDeckBpm = useCallback((channel: AudioChannel) => {
+    const other: AudioChannel = channel === 'bgm' ? 'dialogue' : 'bgm';
+    const thisTrack = tracksRef.current.find(
+      (t) => t.id === (channel === 'bgm' ? bgmStateRef : dialogueStateRef).current.trackId
+    );
+    const otherTrack = tracksRef.current.find(
+      (t) => t.id === (other === 'bgm' ? bgmStateRef : dialogueStateRef).current.trackId
+    );
+    const otherRate = other === 'bgm' ? settingsRef.current.bgmRate : settingsRef.current.dialogueRate;
+
+    if (thisTrack?.bpm && otherTrack?.bpm && thisTrack.bpm > 0) {
+      const targetEffectiveBpm = otherTrack.bpm * otherRate;
+      const nextRate = Math.max(0.5, Math.min(1.75, targetEffectiveBpm / thisTrack.bpm));
+      setSettings((prev) =>
+        channel === 'bgm'
+          ? { ...prev, bgmRate: Number(nextRate.toFixed(2)) }
+          : { ...prev, dialogueRate: Number(nextRate.toFixed(2)) }
+      );
+      return Number(nextRate.toFixed(2));
+    }
+    // Fallback when BPM isn't detected: match the other deck's speed ratio directly
+    setSettings((prev) =>
+      channel === 'bgm' ? { ...prev, bgmRate: otherRate } : { ...prev, dialogueRate: otherRate }
+    );
+    return otherRate;
+  }, []);
+
+  const toggleDeckEq = useCallback((channel: AudioChannel, patch: Partial<DeckEqSettings>) => {
+    const key = channel === 'bgm' ? 'bgmEq' : 'dialogueEq';
+    setSettings((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], ...patch },
+    }));
+  }, []);
+
+  const resetDeckEq = useCallback((channel: AudioChannel) => {
+    const key = channel === 'bgm' ? 'bgmEq' : 'dialogueEq';
+    setSettings((prev) => ({
+      ...prev,
+      [key]: { ...DEFAULT_EQ },
+    }));
+  }, []);
+
+  const autoCrossfadeTo = useCallback(
+    (target: 'bgm' | 'dialogue' | 'center', durationMs = 2400) => {
+      if (fadeRafRef.current !== null) {
+        cancelAnimationFrame(fadeRafRef.current);
+      }
+      const startVal = settingsRef.current.crossfader ?? 0;
+      const endVal = target === 'bgm' ? -1 : target === 'dialogue' ? 1 : 0;
+      if (Math.abs(endVal - startVal) < 0.01) return;
+
+      const startTime = performance.now();
+      setIsAutoFading(true);
+
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startTime) / durationMs);
+        // Smooth ease-in-out curve
+        const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        const val = startVal + (endVal - startVal) * eased;
+        setSettings((prev) => ({ ...prev, crossfader: Number(val.toFixed(3)) }));
+        if (t < 1) {
+          fadeRafRef.current = requestAnimationFrame(step);
+        } else {
+          fadeRafRef.current = null;
+          setIsAutoFading(false);
+        }
+      };
+
+      fadeRafRef.current = requestAnimationFrame(step);
+    },
+    []
+  );
+
+  const playRandomFromList = useCallback(
+    (pool: SoundTrack[]) => {
+      if (pool.length === 0) return;
+      const currentBgm = bgmStateRef.current.trackId;
+      const currentDlg = dialogueStateRef.current.trackId;
+      const filtered = pool.filter((t) => t.id !== currentBgm && t.id !== currentDlg);
+      const source = filtered.length > 0 ? filtered : pool;
+      const pick = source[Math.floor(Math.random() * source.length)];
+      playTrack(pick, { toggleIfPlaying: false, restartIfPaused: true });
+    },
+    [playTrack]
+  );
+
+  const evictTrack = useCallback(
+    (trackId: string) => {
+      if (bgmStateRef.current.trackId === trackId) {
+        stopChannel('bgm');
+        setBgmState((prev) => ({ ...prev, trackId: null, duration: 0, currentTime: 0 }));
+        setCuePoints((prev) => ({ ...prev, bgm: null }));
+      }
+      if (dialogueStateRef.current.trackId === trackId) {
+        stopChannel('dialogue');
+        setDialogueState((prev) => ({ ...prev, trackId: null, duration: 0, currentTime: 0 }));
+        setCuePoints((prev) => ({ ...prev, dialogue: null }));
+      }
+      if (previewTrackIdRef.current === trackId) {
+        stopPreview();
+      }
+      const url = urlCacheRef.current.get(trackId);
+      if (url) {
+        URL.revokeObjectURL(url);
+        urlCacheRef.current.delete(trackId);
+      }
+      try {
+        const raw = localStorage.getItem(LOADED_DECKS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { bgm?: string | null; dialogue?: string | null };
+          const next = {
+            bgm: parsed.bgm === trackId ? null : parsed.bgm ?? null,
+            dialogue: parsed.dialogue === trackId ? null : parsed.dialogue ?? null,
+          };
+          localStorage.setItem(LOADED_DECKS_KEY, JSON.stringify(next));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [stopChannel, stopPreview]
+  );
+
+  const updateSettings = useCallback((patch: Partial<SoundSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const playDjFx = useCallback(
+    (id: DjFxId) => {
+      const s = settingsRef.current;
+      if (s.masterMuted) return;
+      const graph = ensureAudioGraph();
+      if (graph) {
+        // Route into masterGain so DJ FX hit real VU meters & live mix recordings
+        triggerDjFx(id, 1, graph.ctx, graph.masterGain);
+      } else {
+        triggerDjFx(id, s.masterVolume);
+      }
+    },
+    [ensureAudioGraph]
+  );
+
+  const startRecording = useCallback(() => {
+    const graph = ensureAudioGraph();
+    if (!graph || !graph.recordDest || typeof MediaRecorder === 'undefined') {
+      onError?.('Mix recording is not supported in this browser.');
+      return;
+    }
+
+    if (lastRecordingUrlRef.current) {
+      URL.revokeObjectURL(lastRecordingUrlRef.current);
+      setLastRecordingUrl(null);
+    }
+
+    recordChunksRef.current = [];
+    const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+
+    try {
+      const recorder = mimeType
+        ? new MediaRecorder(graph.recordDest.stream, { mimeType })
+        : new MediaRecorder(graph.recordDest.stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(recordChunksRef.current, {
+          type: mimeType || 'audio/webm',
+        });
+        if (blob.size > 0) {
+          const url = URL.createObjectURL(blob);
+          setLastRecordingUrl(url);
+        }
+        setIsRecording(false);
+        if (recordTimerRef.current !== null) {
+          window.clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+      };
+
+      recorder.start(250);
+      mediaRecorderRef.current = recorder;
+      setIsRecording(true);
+      setRecordingSeconds(0);
+
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      onError?.('Could not start mix recording.');
+    }
+  }, [ensureAudioGraph, onError]);
+
+  const stopRecording = useCallback(() => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const clearRecording = useCallback(() => {
+    if (lastRecordingUrlRef.current) {
+      URL.revokeObjectURL(lastRecordingUrlRef.current);
+      setLastRecordingUrl(null);
+    }
+    setRecordingSeconds(0);
+  }, []);
+
+  const isBgmDucked =
+    settings.duckBgmOnDialogue &&
+    dialogueState.status === 'playing' &&
+    !dialogueState.muted &&
+    !settings.masterMuted &&
+    bgmState.status === 'playing';
+
+  return {
+    settings,
+    updateSettings,
+    updateDeckEq: toggleDeckEq,
+    resetDeckEq,
+    toggleDeckFx,
+    bgmState,
+    dialogueState,
+    cuePoints,
+    hotCues,
+    loopRegions,
+    lastActiveChannel,
+    isBgmDucked,
+    isAutoFading,
+    isRecording,
+    recordingSeconds,
+    lastRecordingUrl,
+    getLevels,
+    previewTrackId,
+    togglePreviewTrack,
+    stopPreview,
+    loadTrackToDeck,
+    playTrack,
+    stopChannel,
+    stopAll,
+    pauseChannel,
+    resumeChannel,
+    togglePlayPauseChannel,
+    seekChannel,
+    nudgeDeck,
+    setDeckCue,
+    jumpToCue,
+    triggerHotCue,
+    clearHotCue,
+    setLoopIn,
+    setLoopOut,
+    toggleLoopRegion,
+    clearLoopRegion,
+    syncDeckBpm,
+    toggleChannelMute,
+    autoCrossfadeTo,
+    playRandomFromList,
+    evictTrack,
+    playDjFx,
+    startRecording,
+    stopRecording,
+    clearRecording,
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Tamil Fun Sound Box",
+  "description": "Offline-ready Tamil entertainment soundboard for live events, friend gatherings, mass BGMs, situation cues, and counter dialogues.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
