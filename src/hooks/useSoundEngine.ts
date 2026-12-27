@@ -648,12 +648,30 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
 
   const resolveBlobUrl = useCallback(async (track: SoundTrack): Promise<string | null> => {
     const cached = urlCacheRef.current.get(track.id);
-    if (cached) return cached;
+    if (cached) {
+      // Refresh insertion order so frequently used tracks stay resident.
+      urlCacheRef.current.delete(track.id);
+      urlCacheRef.current.set(track.id, cached);
+      return cached;
+    }
 
     const blob = await getBlobOrRegenerateSample(track);
     if (!blob) return null;
 
     const url = URL.createObjectURL(blob);
+
+    // Keep only a small LRU set. Large libraries can otherwise accumulate one
+    // browser blob URL per played track and make deployed sessions sluggish.
+    const MAX_BLOB_URLS = 12;
+    if (urlCacheRef.current.size >= MAX_BLOB_URLS) {
+      const oldest = urlCacheRef.current.keys().next().value as string | undefined;
+      if (oldest) {
+        const oldUrl = urlCacheRef.current.get(oldest);
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+        urlCacheRef.current.delete(oldest);
+      }
+    }
+
     urlCacheRef.current.set(track.id, url);
     return url;
   }, []);
@@ -714,10 +732,20 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       }
 
       el.pause();
-      if (el.src !== url) {
+      const sourceChanged = el.src !== url;
+      if (sourceChanged) {
         el.src = url;
+        // A newly assigned blob URL starts at its beginning. Seeking before
+        // metadata is available can make Chromium request an invalid byte range.
+      } else if (isSameTrack && el.currentTime > 0) {
+        // Only seek an already-loaded source. For a fresh source, let the
+        // media element initialize naturally from byte zero.
+        try {
+          el.currentTime = 0;
+        } catch {
+          // Ignore a transient seek error while the browser is still loading metadata.
+        }
       }
-      el.currentTime = 0;
       el.loop = channel === 'bgm' ? settingsRef.current.bgmLoop : settingsRef.current.dialogueLoop;
 
       if (!isSameTrack) {
@@ -782,8 +810,11 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         return;
       }
       el.pause();
-      if (el.src !== url) el.src = url;
-      el.currentTime = 0;
+      if (el.src !== url) {
+        el.src = url;
+        // A new blob resource is already positioned at zero; don't seek until
+        // its metadata/range map has been initialized by the browser.
+      }
       el.loop = false;
       el.volume = settingsRef.current.masterMuted ? 0 : clamp(settingsRef.current.masterVolume);
       setPreviewTrackId(track.id);

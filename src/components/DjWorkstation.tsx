@@ -962,6 +962,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [levels, setLevels] = useState({ bgm: 0, dialogue: 0, master: 0 });
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [visibleTrackLimit, setVisibleTrackLimit] = useState(200);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -1283,12 +1284,18 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [searchQuery, selectedFolderId, tracks]);
 
+  const visibleFilteredTracks = useMemo(
+    () => filteredTracks.slice(0, visibleTrackLimit),
+    [filteredTracks, visibleTrackLimit]
+  );
+
   const selectedTracks = useMemo(
     () => tracks.filter((track) => selectedTrackIds.has(track.id)),
     [selectedTrackIds, tracks]
   );
   const allVisibleTracksSelected =
-    filteredTracks.length > 0 && filteredTracks.every((track) => selectedTrackIds.has(track.id));
+    visibleFilteredTracks.length > 0 &&
+    visibleFilteredTracks.every((track) => selectedTrackIds.has(track.id));
 
   const activeEqA = settings.bgmEq;
   const activeEqB = settings.dialogueEq;
@@ -1562,7 +1569,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                       const checked = event.target.checked;
                       setSelectedTrackIds((prev) => {
                         const next = new Set(prev);
-                        for (const track of filteredTracks) {
+                        for (const track of visibleFilteredTracks) {
                           if (checked) next.add(track.id);
                           else next.delete(track.id);
                         }
@@ -1822,7 +1829,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
         {/* COMPACT 2-ROW CENTRAL MIXER */}
         <section className="flex flex-col justify-between gap-1.5 bg-[#0F1116] p-2">
           <div className="flex items-center justify-between border-b border-white/10 pb-1">
-            <span className="font-mono text-[9px] font-extrabold tracking-widest text-cyan-400">
+            <span className="font-mono text-[9px] font-extrabold tracking-widest text-white">
               CH A
             </span>
             <button
@@ -1972,9 +1979,11 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                   min={0}
                   max={1}
                   step={0.01}
-                  value={settings.bgmVolume}
-                  aria-label="Channel A volume fader"
-                  onChange={(e) => onUpdateSettings({ bgmVolume: Number(e.target.value) })}
+                  value={settings.masterMuted ? 0 : settings.masterVolume}
+                  aria-label="Master output volume"
+                  onChange={(e) =>
+                    onUpdateSettings({ masterVolume: Number(e.target.value), masterMuted: false })
+                  }
                   className="dj-vertical-fader"
                   style={{ height: '86px', width: '22px' }}
                 />
@@ -1986,7 +1995,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                   min={0}
                   max={1}
                   step={0.01}
-                  value={settings.dialogueVolume}
+                  value={dialogueState.muted ? 0 : settings.dialogueVolume}
                   aria-label="Channel B volume fader"
                   onChange={(e) => onUpdateSettings({ dialogueVolume: Number(e.target.value) })}
                   className="dj-vertical-fader"
@@ -2289,7 +2298,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
         type="file"
         webkitdirectory=""
         multiple
-        accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac"
+        accept="audio/*,.mp3,.wav,.m4a,.flac,.aac"
         className="hidden"
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []).filter(isAudioFile);
@@ -2552,7 +2561,8 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
               onChange={(e) =>
                 onUpdateSettings({ masterVolume: Number(e.target.value), masterMuted: false })
               }
-              className="console-slider w-20"
+              className="dj-vertical-fader"
+              style={{ height: '86px', width: '22px' }}
             />
             <span className="w-8 text-right font-mono text-[10px] tabular-nums text-white/70">
               {settings.masterMuted ? 'MUTE' : `${Math.round(settings.masterVolume * 100)}%`}
