@@ -1,7 +1,6 @@
-import coreURL from '@ffmpeg/core?url';
-import wasmURL from '@ffmpeg/core/wasm?url';
 import type { FFmpeg } from '@ffmpeg/ffmpeg';
 
+const FFMPEG_CORE_BASE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm';
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoad: Promise<FFmpeg> | null = null;
 let conversionQueue: Promise<void> = Promise.resolve();
@@ -17,7 +16,22 @@ async function getFfmpeg(): Promise<FFmpeg> {
         ffmpegLogs.push(message);
         if (ffmpegLogs.length > 40) ffmpegLogs.shift();
       });
-      await ffmpeg.load({ coreURL, wasmURL });
+      const [coreURL, wasmURL] = await Promise.all([
+        fetch(`${FFMPEG_CORE_BASE}/ffmpeg-core.js`, { mode: 'cors' }),
+        fetch(`${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, { mode: 'cors' }),
+      ]).then(async ([coreResponse, wasmResponse]) => {
+        if (!coreResponse.ok || !wasmResponse.ok) {
+          throw new Error('Could not download the browser audio decoder. Check your internet connection and try again.');
+        }
+        const [coreBlob, wasmBlob] = await Promise.all([coreResponse.blob(), wasmResponse.blob()]);
+        return [URL.createObjectURL(coreBlob), URL.createObjectURL(wasmBlob)] as const;
+      });
+      try {
+        await ffmpeg.load({ coreURL, wasmURL });
+      } finally {
+        URL.revokeObjectURL(coreURL);
+        URL.revokeObjectURL(wasmURL);
+      }
       ffmpegInstance = ffmpeg;
       return ffmpeg;
     })().catch((error: unknown) => {

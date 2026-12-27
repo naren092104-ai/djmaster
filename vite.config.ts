@@ -48,7 +48,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [
             {
-              urlPattern: /\/assets\/ffmpeg-core-[^/]+\.wasm$/i,
+              urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/@ffmpeg\/core@0\.13\.0\/dist\/esm\/ffmpeg-core\.(?:js|wasm)$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'browser-audio-decoder',
