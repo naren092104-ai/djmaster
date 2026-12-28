@@ -2819,7 +2819,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
             <input
               type="range"
               min={0}
-              max={1}
+              max={1.5}
               step={0.01}
               value={settings.masterMuted ? 0 : settings.masterVolume}
               aria-label="Master output volume"
@@ -2827,6 +2827,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                 onUpdateSettings({ masterVolume: Number(e.target.value), masterMuted: false })
               }
               className="dj-vertical-fader"
+              title="Master volume can boost up to 150%; limiter helps prevent clipping"
               style={{ height: '86px', width: '22px' }}
             />
             <span className="w-8 text-right font-mono text-[10px] tabular-nums text-white/70">

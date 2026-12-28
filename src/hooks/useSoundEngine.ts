@@ -438,6 +438,36 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   }, [settings]);
 
   useEffect(() => {
+    const handleMediaVolumeKey = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+      ) {
+        return;
+      }
+
+      if (!['AudioVolumeUp', 'AudioVolumeDown', 'AudioVolumeMute'].includes(event.key)) return;
+      event.preventDefault();
+
+      if (event.key === 'AudioVolumeMute') {
+        setSettings((current) => ({ ...current, masterMuted: !current.masterMuted }));
+        return;
+      }
+
+      const delta = event.key === 'AudioVolumeUp' ? 0.05 : -0.05;
+      setSettings((current) => ({
+        ...current,
+        masterVolume: Math.max(0, Math.min(1.5, current.masterVolume + delta)),
+        masterMuted: false,
+      }));
+    };
+
+    window.addEventListener('keydown', handleMediaVolumeKey);
+    return () => window.removeEventListener('keydown', handleMediaVolumeKey);
+  }, []);
+
+  useEffect(() => {
     bgmStateRef.current = bgmState;
   }, [bgmState]);
 
@@ -498,8 +528,19 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const dialogueOutput = ctx.createMediaStreamDestination();
       const bgmOutputGain = ctx.createGain();
       const dialogueOutputGain = ctx.createGain();
-      bgmOutputGain.connect(bgmOutput);
-      dialogueOutputGain.connect(dialogueOutput);
+      const bgmOutputLimiter = ctx.createDynamicsCompressor();
+      const dialogueOutputLimiter = ctx.createDynamicsCompressor();
+      for (const limiter of [bgmOutputLimiter, dialogueOutputLimiter]) {
+        limiter.threshold.value = -3;
+        limiter.knee.value = 6;
+        limiter.ratio.value = 8;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.15;
+      }
+      bgmOutputGain.connect(bgmOutputLimiter);
+      bgmOutputLimiter.connect(bgmOutput);
+      dialogueOutputGain.connect(dialogueOutputLimiter);
+      dialogueOutputLimiter.connect(dialogueOutput);
 
       const bgmOutputSink = new Audio();
       bgmOutputSink.srcObject = bgmOutput.stream;
@@ -630,7 +671,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       s.masterMuted || bState.muted ? 0 : clamp(s.bgmVolume * bgmTrackVol * gainA * duckFactor);
     const dlgEffective =
       s.masterMuted || dState.muted ? 0 : clamp(s.dialogueVolume * dlgTrackVol * gainB);
-    const masterEffective = s.masterMuted ? 0 : clamp(s.masterVolume);
+    const masterEffective = s.masterMuted ? 0 : clamp(s.masterVolume, 0, 1.5);
 
     const graph = graphRef.current;
     if (graph) {
