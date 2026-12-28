@@ -445,36 +445,6 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   }, [settings]);
 
   useEffect(() => {
-    const handleMediaVolumeKey = (event: KeyboardEvent) => {
-      const target = event.target;
-      if (
-        target instanceof HTMLElement &&
-        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
-      ) {
-        return;
-      }
-
-      if (!['AudioVolumeUp', 'AudioVolumeDown', 'AudioVolumeMute'].includes(event.key)) return;
-      event.preventDefault();
-
-      if (event.key === 'AudioVolumeMute') {
-        setSettings((current) => ({ ...current, masterMuted: !current.masterMuted }));
-        return;
-      }
-
-      const delta = event.key === 'AudioVolumeUp' ? 0.05 : -0.05;
-      setSettings((current) => ({
-        ...current,
-        masterVolume: Math.max(0, Math.min(1.5, current.masterVolume + delta)),
-        masterMuted: false,
-      }));
-    };
-
-    window.addEventListener('keydown', handleMediaVolumeKey);
-    return () => window.removeEventListener('keydown', handleMediaVolumeKey);
-  }, []);
-
-  useEffect(() => {
     bgmStateRef.current = bgmState;
   }, [bgmState]);
 

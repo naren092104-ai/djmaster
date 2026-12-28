@@ -451,6 +451,9 @@ const DeckOutputPicker: React.FC<DeckOutputPickerProps> = ({
           {message}
         </span>
       )}
+      <span className="col-span-full text-[9px] leading-relaxed text-white/40">
+        Windows volume keys control the system-default output. Select “System default” here for those keys to affect this deck.
+      </span>
     </div>
   );
 };
