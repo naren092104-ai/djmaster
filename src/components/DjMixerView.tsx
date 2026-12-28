@@ -991,7 +991,7 @@ export const DjMixerView: React.FC<DjMixerViewProps> = ({
                 type="range"
                 aria-label="Master Volume"
                 min={0}
-                max={1.5}
+                max={1}
                 step={0.02}
                 value={settings.masterMuted ? 0 : settings.masterVolume}
                 onChange={(e) =>

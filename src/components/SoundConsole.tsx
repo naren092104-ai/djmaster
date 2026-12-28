@@ -492,7 +492,7 @@ export const SoundConsole: React.FC<SoundConsoleProps> = ({
                 type="range"
                 aria-label="Master volume"
                 min={0}
-                max={1.5}
+                max={1}
                 step={0.02}
                 value={settings.masterMuted ? 0 : settings.masterVolume}
                 onChange={(e) =>

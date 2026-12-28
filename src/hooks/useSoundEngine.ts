@@ -73,6 +73,9 @@ function loadSettings(): SoundSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      masterVolume: Number.isFinite(Number(parsed.masterVolume))
+        ? clamp(Number(parsed.masterVolume))
+        : DEFAULT_SETTINGS.masterVolume,
       bgmEq: { ...DEFAULT_EQ, ...(parsed.bgmEq ?? {}) },
       dialogueEq: { ...DEFAULT_EQ, ...(parsed.dialogueEq ?? {}) },
       bgmFx: { ...DEFAULT_FX, ...(parsed.bgmFx ?? {}) },
@@ -142,6 +145,8 @@ interface MasterAudioGraph {
   dialogue: DeckAudioGraph;
   bgmOutput: MediaStreamAudioDestinationNode;
   dialogueOutput: MediaStreamAudioDestinationNode;
+  bgmOutputLimiter: DynamicsCompressorNode;
+  dialogueOutputLimiter: DynamicsCompressorNode;
   bgmOutputSink: HTMLAudioElement;
   dialogueOutputSink: HTMLAudioElement;
   masterGain: GainNode;
@@ -410,12 +415,12 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   const previewTrackIdRef = useRef<string | null>(null);
   const decksRestoredRef = useRef(false);
   const graphRef = useRef<MasterAudioGraph | null>(null);
+  const outputDeviceIdsRef = useRef<Record<AudioChannel, string>>(loadDeckOutputIds());
   const loadTrackToDeckRef = useRef<((
     channel: AudioChannel,
     track: SoundTrack,
     options?: { autoPlay?: boolean; toggleIfPlaying?: boolean; restartIfPaused?: boolean }
   ) => Promise<void>) | null>(null);
-  const outputDeviceIdsRef = useRef<Record<AudioChannel, string>>(loadDeckOutputIds());
   const urlCacheRef = useRef<Map<string, string>>(new Map());
   const tracksRef = useRef<SoundTrack[]>(tracks);
   const settingsRef = useRef<SoundSettings>(settings);
@@ -480,6 +485,55 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
 
   const ensureAudioGraph = useCallback((): MasterAudioGraph | null => {
     if (graphRef.current) {
+      const legacyGraph = graphRef.current as MasterAudioGraph & {
+        bgmOutput?: MediaStreamAudioDestinationNode;
+        dialogueOutput?: MediaStreamAudioDestinationNode;
+        bgmOutputLimiter?: DynamicsCompressorNode;
+        dialogueOutputLimiter?: DynamicsCompressorNode;
+        bgmOutputSink?: HTMLAudioElement;
+        dialogueOutputSink?: HTMLAudioElement;
+      };
+      if (!legacyGraph.bgmOutput || !legacyGraph.dialogueOutput || !legacyGraph.bgmOutputSink || !legacyGraph.dialogueOutputSink) {
+        const createOutputRoute = (deck: DeckAudioGraph) => {
+          const output = legacyGraph.ctx.createMediaStreamDestination();
+          const limiter = legacyGraph.ctx.createDynamicsCompressor();
+          limiter.threshold.value = -3;
+          limiter.knee.value = 6;
+          limiter.ratio.value = 8;
+          limiter.attack.value = 0.003;
+          limiter.release.value = 0.15;
+          deck.outputGain.disconnect();
+          deck.outputGain.connect(limiter);
+          limiter.connect(output);
+          const sink = new Audio();
+          sink.srcObject = output.stream;
+          sink.volume = 1;
+          return { output, limiter, sink };
+        };
+        legacyGraph.bgmOutputSink?.pause();
+        legacyGraph.dialogueOutputSink?.pause();
+        if (legacyGraph.bgmOutputSink) legacyGraph.bgmOutputSink.srcObject = null;
+        if (legacyGraph.dialogueOutputSink) legacyGraph.dialogueOutputSink.srcObject = null;
+        const bgmRoute = createOutputRoute(legacyGraph.bgm);
+        const dialogueRoute = createOutputRoute(legacyGraph.dialogue);
+        legacyGraph.bgmOutput = bgmRoute.output;
+        legacyGraph.dialogueOutput = dialogueRoute.output;
+        legacyGraph.bgmOutputLimiter = bgmRoute.limiter;
+        legacyGraph.dialogueOutputLimiter = dialogueRoute.limiter;
+        legacyGraph.bgmOutputSink = bgmRoute.sink;
+        legacyGraph.dialogueOutputSink = dialogueRoute.sink;
+        const saved = outputDeviceIdsRef.current;
+        const applySavedDevice = (sink: HTMLAudioElement, deviceId: string, channel: AudioChannel) => {
+          const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+          if (deviceId && sinkWithId.setSinkId) {
+            void sinkWithId.setSinkId(deviceId).catch(() => {
+              outputDeviceIdsRef.current = { ...outputDeviceIdsRef.current, [channel]: '' };
+            });
+          }
+        };
+        applySavedDevice(bgmRoute.sink, saved.bgm, 'bgm');
+        applySavedDevice(dialogueRoute.sink, saved.dialogue, 'dialogue');
+      }
       return graphRef.current;
     }
 
@@ -515,15 +569,15 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         limiter.release.value = 0.15;
       }
       bgmOutputGain.connect(bgmOutputLimiter);
-      bgmOutputLimiter.connect(bgmOutput);
       dialogueOutputGain.connect(dialogueOutputLimiter);
+      bgmOutputLimiter.connect(bgmOutput);
       dialogueOutputLimiter.connect(dialogueOutput);
 
       const bgmOutputSink = new Audio();
-      bgmOutputSink.srcObject = bgmOutput.stream;
-      bgmOutputSink.volume = 1;
       const dialogueOutputSink = new Audio();
+      bgmOutputSink.srcObject = bgmOutput.stream;
       dialogueOutputSink.srcObject = dialogueOutput.stream;
+      bgmOutputSink.volume = 1;
       dialogueOutputSink.volume = 1;
 
       let recordDest: MediaStreamAudioDestinationNode | null = null;
@@ -536,14 +590,16 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const dialogue = createDeckGraph(ctx, dlgEl, masterGain, dialogueOutputGain);
 
       const savedOutputIds = outputDeviceIdsRef.current;
-      const bgmSinkWithId = bgmOutputSink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
-      const dialogueSinkWithId = dialogueOutputSink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
-      if (savedOutputIds.bgm && bgmSinkWithId.setSinkId) {
-        void bgmSinkWithId.setSinkId(savedOutputIds.bgm).catch(() => {});
-      }
-      if (savedOutputIds.dialogue && dialogueSinkWithId.setSinkId) {
-        void dialogueSinkWithId.setSinkId(savedOutputIds.dialogue).catch(() => {});
-      }
+      const setSavedSink = (sink: HTMLAudioElement, deviceId: string) => {
+        const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+        if (deviceId && sinkWithId.setSinkId) {
+          void sinkWithId.setSinkId(deviceId).catch(() => {
+            outputDeviceIdsRef.current = { ...outputDeviceIdsRef.current, [sink === bgmOutputSink ? 'bgm' : 'dialogue']: '' };
+          });
+        }
+      };
+      setSavedSink(bgmOutputSink, savedOutputIds.bgm);
+      setSavedSink(dialogueOutputSink, savedOutputIds.dialogue);
 
       // Once routed through Web Audio, keep HTMLAudioElement volumes at 1.0
       bgmEl.volume = 1;
@@ -555,6 +611,8 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         dialogue,
         bgmOutput,
         dialogueOutput,
+        bgmOutputLimiter,
+        dialogueOutputLimiter,
         bgmOutputSink,
         dialogueOutputSink,
         masterGain,
@@ -569,41 +627,59 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   }, []);
 
   const setDeckAudioOutput = useCallback(async (channel: AudioChannel, deviceId: string) => {
-    const graph = ensureAudioGraph();
-    if (!graph) throw new Error('Audio output is not ready yet. Try again after interacting with the app.');
+    const graph = ensureAudioGraph() as (MasterAudioGraph & {
+      bgmOutputSink?: HTMLAudioElement;
+      dialogueOutputSink?: HTMLAudioElement;
+      bgmOutput?: MediaStreamAudioDestinationNode;
+      dialogueOutput?: MediaStreamAudioDestinationNode;
+    }) | null;
+    if (!graph) throw new Error('Audio is not ready. Press Play once, then select the output again.');
     const sink = channel === 'bgm' ? graph.bgmOutputSink : graph.dialogueOutputSink;
+    const output = channel === 'bgm' ? graph.bgmOutput : graph.dialogueOutput;
+    if (!sink || !output) throw new Error('Audio graph changed; refresh the page, then select the output again.');
+
     const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
     if (!sinkWithId.setSinkId) {
-      throw new Error('Per-deck output selection is not supported in this browser.');
+      throw new Error('This browser does not support choosing a separate output for each deck.');
     }
     await sinkWithId.setSinkId(deviceId);
+    sink.srcObject = output.stream;
+    await sink.play();
+
     outputDeviceIdsRef.current = { ...outputDeviceIdsRef.current, [channel]: deviceId };
     try {
       localStorage.setItem(DECK_OUTPUTS_KEY, JSON.stringify(outputDeviceIdsRef.current));
     } catch {
-      // Keep the selected output for this session if storage is unavailable.
+      // Retain the route for this session if storage is unavailable.
     }
   }, [ensureAudioGraph]);
 
   const testDeckAudioOutput = useCallback(async (channel: AudioChannel, deviceId: string) => {
-    const graph = ensureAudioGraph();
-    if (!graph) throw new Error('Audio output is not ready yet. Try again after interacting with the app.');
-    const ctx = graph.ctx;
+    const graph = ensureAudioGraph() as (MasterAudioGraph & {
+      bgmOutputSink?: HTMLAudioElement;
+      dialogueOutputSink?: HTMLAudioElement;
+      bgmOutput?: MediaStreamAudioDestinationNode;
+      dialogueOutput?: MediaStreamAudioDestinationNode;
+    }) | null;
+    if (!graph) throw new Error('Audio is not ready. Press Play once, then test the output again.');
     const sink = channel === 'bgm' ? graph.bgmOutputSink : graph.dialogueOutputSink;
     const output = channel === 'bgm' ? graph.bgmOutput : graph.dialogueOutput;
+    if (!sink || !output) throw new Error('Audio graph changed; refresh the page, then test the output again.');
+
     const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
     if (!sinkWithId.setSinkId) {
-      throw new Error('Per-deck output testing is not supported in this browser.');
+      throw new Error('This browser does not support testing separate deck outputs.');
     }
 
     const previousDeviceId = outputDeviceIdsRef.current[channel];
-    await ctx.resume();
+    await graph.ctx.resume();
     try {
       await sinkWithId.setSinkId(deviceId);
+      sink.srcObject = output.stream;
       await sink.play();
-      const oscillator = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const startAt = ctx.currentTime;
+      const oscillator = graph.ctx.createOscillator();
+      const gain = graph.ctx.createGain();
+      const startAt = graph.ctx.currentTime;
       oscillator.frequency.value = 440;
       gain.gain.setValueAtTime(0, startAt);
       gain.gain.linearRampToValueAtTime(0.12, startAt + 0.04);
@@ -622,6 +698,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       });
     } finally {
       await sinkWithId.setSinkId(previousDeviceId);
+      sink.srcObject = output.stream;
     }
   }, [ensureAudioGraph]);
 
@@ -648,7 +725,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       s.masterMuted || bState.muted ? 0 : clamp(s.bgmVolume * bgmTrackVol * gainA * duckFactor);
     const dlgEffective =
       s.masterMuted || dState.muted ? 0 : clamp(s.dialogueVolume * dlgTrackVol * gainB);
-    const masterEffective = s.masterMuted ? 0 : clamp(s.masterVolume, 0, 1.5);
+    const masterEffective = s.masterMuted ? 0 : clamp(s.masterVolume);
 
     const graph = graphRef.current;
     if (graph) {
@@ -1530,7 +1607,11 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   );
 
   const updateSettings = useCallback((patch: Partial<SoundSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
+    setSettings((prev) => ({
+      ...prev,
+      ...patch,
+      ...(patch.masterVolume === undefined ? {} : { masterVolume: clamp(patch.masterVolume) }),
+    }));
   }, []);
 
   const playDjFx = useCallback(
@@ -1604,11 +1685,12 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     let unlocked = false;
     const unlockAudio = () => {
       void resumeSharedAudioContext();
-      const graph = ensureAudioGraph();
-      if (graph) {
-        void graph.bgmOutputSink.play().catch(() => {});
-        void graph.dialogueOutputSink.play().catch(() => {});
-      }
+      const graph = ensureAudioGraph() as (MasterAudioGraph & {
+        bgmOutputSink?: HTMLAudioElement;
+        dialogueOutputSink?: HTMLAudioElement;
+      }) | null;
+      void graph?.bgmOutputSink?.play().catch(() => {});
+      void graph?.dialogueOutputSink?.play().catch(() => {});
 
       if (unlocked) return;
       unlocked = true;
