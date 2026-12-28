@@ -115,12 +115,24 @@ interface DjWorkstationProps {
   onMergeDuplicates: () => void;
   onAutoSort: () => void;
   onNotify: (msg: string) => void;
+  onSetDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
+  onTestDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
 }
 
 const BROWSER_DOCK_KEY = 'dj_master_browser_dock_v1';
 const FOLDER_PANEL_COLLAPSED_KEY = 'dj_master_folder_panel_collapsed_v1';
+const DECK_OUTPUTS_KEY = 'dj_master_deck_outputs_v1';
 const ALL_FOLDER_ID = 'all';
 const NEW_FOLDER_DESTINATION = 'new-folder';
+
+function loadSavedDeckOutput(channel: AudioChannel): string {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DECK_OUTPUTS_KEY) ?? '{}') as Partial<Record<AudioChannel, string>>;
+    return typeof saved[channel] === 'string' ? saved[channel] : '';
+  } catch {
+    return '';
+  }
+}
 
 function isAudioFile(f: File): boolean {
   return isSupportedAudioFile(f);
@@ -303,6 +315,146 @@ const DeckWaveformBar: React.FC<WaveformOverviewProps> = ({
   );
 };
 
+interface DeckOutputPickerProps {
+  channel: AudioChannel;
+  label: string;
+  accentHex: string;
+  audioOutputs: MediaDeviceInfo[];
+  onChooseAudioOutput: () => Promise<MediaDeviceInfo | null>;
+  onSetDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
+  onTestDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
+}
+
+const DeckOutputPicker: React.FC<DeckOutputPickerProps> = ({
+  channel,
+  label,
+  accentHex,
+  audioOutputs,
+  onChooseAudioOutput,
+  onSetDeckAudioOutput,
+  onTestDeckAudioOutput,
+}) => {
+  const [activeOutputId, setActiveOutputId] = useState(() => loadSavedDeckOutput(channel));
+  const [pendingOutputId, setPendingOutputId] = useState(() => loadSavedDeckOutput(channel));
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleChoose = async () => {
+    const device = await onChooseAudioOutput();
+    if (device) {
+      setPendingOutputId(device.deviceId);
+      setBusy(true);
+      try {
+        await onSetDeckAudioOutput(channel, device.deviceId);
+        setActiveOutputId(device.deviceId);
+        setMessage(`Deck ${label} now plays through ${device.label || 'the selected device'}.`);
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Could not switch this deck output.');
+      } finally {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleTest = async () => {
+    setBusy(true);
+    setMessage('Playing a short test tone…');
+    try {
+      await onTestDeckAudioOutput(channel, pendingOutputId);
+      setMessage(`Deck ${label} test finished. Its selected output remains active.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not test this audio output.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApply = async () => {
+    setBusy(true);
+    try {
+      await onSetDeckAudioOutput(channel, pendingOutputId);
+      setActiveOutputId(pendingOutputId);
+      setMessage(`Deck ${label} output changed.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not switch this deck output.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectOutput = async (deviceId: string) => {
+    setPendingOutputId(deviceId);
+    setBusy(true);
+    setMessage('Switching this deck output…');
+    try {
+      await onSetDeckAudioOutput(channel, deviceId);
+      setActiveOutputId(deviceId);
+      const selectedDevice = audioOutputs.find((device) => device.deviceId === deviceId);
+      setMessage(`Deck ${label} now plays through ${selectedDevice?.label || 'the selected device'}.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not switch this deck output.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] items-center gap-1.5 border border-white/10 bg-[#08090C] px-2 py-1.5">
+      <span className="font-mono text-[8px] font-bold tracking-wider" style={{ color: accentHex }}>
+        OUT
+      </span>
+      <select
+        value={pendingOutputId}
+        onChange={(event) => void handleSelectOutput(event.target.value)}
+        disabled={busy}
+        aria-label={`Deck ${label} audio output`}
+        className="min-w-0 border border-white/15 bg-[#06070A] px-1.5 py-1 font-mono text-[10px] text-white/85 outline-none focus:border-cyan-400/60"
+      >
+        <option value="">System default</option>
+        {pendingOutputId && !audioOutputs.some((device) => device.deviceId === pendingOutputId) && (
+          <option value={pendingOutputId}>Saved output device</option>
+        )}
+        {audioOutputs.map((device, index) => (
+          <option key={device.deviceId || `output-${index}`} value={device.deviceId}>
+            {device.label || `Audio output ${index + 1}`}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        onClick={handleChoose}
+        disabled={busy}
+        className="border border-white/15 px-1.5 py-1 font-mono text-[9px] text-white/70 hover:border-white/35 hover:text-white disabled:opacity-40"
+      >
+        Add device…
+      </button>
+      <button
+        type="button"
+        onClick={handleTest}
+        disabled={busy}
+        className="border border-cyan-400/35 px-2 py-1 font-mono text-[9px] text-cyan-200 hover:bg-cyan-400/10 disabled:opacity-40"
+      >
+        {busy ? '…' : 'Test'}
+      </button>
+      {pendingOutputId !== activeOutputId && (
+        <button
+          type="button"
+          onClick={handleApply}
+          disabled={busy}
+          className="border border-emerald-400/35 px-2 py-1 font-mono text-[9px] text-emerald-200 hover:bg-emerald-400/10 disabled:opacity-40"
+        >
+          Retry
+        </button>
+      )}
+      {message && (
+        <span role="status" className="col-span-full text-[9px] leading-relaxed text-white/50">
+          {message}
+        </span>
+      )}
+    </div>
+  );
+};
+
 interface DeckPanelProps {
   channel: AudioChannel;
   label: string;
@@ -315,6 +467,10 @@ interface DeckPanelProps {
   hotCues: Array<number | null>;
   loopRegion: DeckLoopRegion;
   trackLoop: boolean;
+  audioOutputs: MediaDeviceInfo[];
+  onChooseAudioOutput: () => Promise<MediaDeviceInfo | null>;
+  onSetDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
+  onTestDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
   isDragTarget: boolean;
   onDragStateChange: (ch: AudioChannel | null) => void;
   onDropTrackId: (ch: AudioChannel, trackId: string) => void;
@@ -349,6 +505,10 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
   hotCues,
   loopRegion,
   trackLoop,
+  audioOutputs,
+  onChooseAudioOutput,
+  onSetDeckAudioOutput,
+  onTestDeckAudioOutput,
   isDragTarget,
   onDragStateChange,
   onDropTrackId,
@@ -522,6 +682,16 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
           </button>
         </div>
       </div>
+
+      <DeckOutputPicker
+        channel={channel}
+        label={label === 'DECK A' ? 'A' : 'B'}
+        accentHex={accentHex}
+        audioOutputs={audioOutputs}
+        onChooseAudioOutput={onChooseAudioOutput}
+        onSetDeckAudioOutput={onSetDeckAudioOutput}
+        onTestDeckAudioOutput={onTestDeckAudioOutput}
+      />
 
       {/* Inline waveform only on mobile/tablet where stacked top overview is hidden or scrolled */}
       <div className="xl:hidden">
@@ -933,6 +1103,8 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   onMergeDuplicates,
   onAutoSort,
   onNotify,
+  onSetDeckAudioOutput,
+  onTestDeckAudioOutput,
 }) => {
   const [browserDock, setBrowserDock] = useState<'bottom' | 'top'>(() => {
     try {
@@ -1238,14 +1410,72 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!settingsOpen) return;
     if (navigator.mediaDevices?.enumerateDevices) {
-      navigator.mediaDevices
-        .enumerateDevices()
-        .then((devices) => setAudioOutputs(devices.filter((d) => d.kind === 'audiooutput')))
-        .catch(() => setAudioOutputs([]));
+      const refreshOutputs = () => {
+        navigator.mediaDevices?.enumerateDevices()
+          .then((devices) => {
+            setAudioOutputs((current) => {
+              const outputDevices = devices.filter((device) => device.kind === 'audiooutput');
+              const enumeratedIds = new Set(outputDevices.map((device) => device.deviceId));
+              return [...outputDevices, ...current.filter((device) => !enumeratedIds.has(device.deviceId))];
+            });
+          })
+          .catch(() => {});
+      };
+
+      refreshOutputs();
+      navigator.mediaDevices?.addEventListener?.('devicechange', refreshOutputs);
+      return () => navigator.mediaDevices?.removeEventListener?.('devicechange', refreshOutputs);
     }
-  }, [settingsOpen]);
+  }, []);
+
+  const handleChooseAudioOutput = useCallback(async () => {
+    const mediaDevices = navigator.mediaDevices as MediaDevices & {
+      selectAudioOutput?: () => Promise<MediaDeviceInfo>;
+    };
+    try {
+      if (mediaDevices.selectAudioOutput) {
+        const device = await mediaDevices.selectAudioOutput();
+        setAudioOutputs((current) => [
+          ...current.filter((item) => item.deviceId !== device.deviceId),
+          device,
+        ]);
+        mediaDevices.enumerateDevices()
+          .then((devices) => {
+            setAudioOutputs((current) => {
+              const outputDevices = devices.filter((item) => item.kind === 'audiooutput');
+              const enumeratedIds = new Set(outputDevices.map((item) => item.deviceId));
+              return [...outputDevices, ...current.filter((item) => !enumeratedIds.has(item.deviceId))];
+            });
+          })
+          .catch(() => {});
+        return device;
+      }
+
+      const shouldRevealDevices = window.confirm(
+        'This browser does not have an output picker. To reveal your available speakers, allow temporary microphone access? The app will not record audio and will stop the microphone immediately.'
+      );
+      if (!shouldRevealDevices) return null;
+
+      const stream = await mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      const devices = await mediaDevices.enumerateDevices();
+      const outputs = devices.filter((device) => device.kind === 'audiooutput');
+      setAudioOutputs((current) => {
+        const enumeratedIds = new Set(outputs.map((device) => device.deviceId));
+        return [...outputs, ...current.filter((device) => !enumeratedIds.has(device.deviceId))];
+      });
+      onNotify(outputs.length > 1
+        ? `Found ${outputs.length} audio outputs. Choose one from the Deck A or Deck B dropdown.`
+        : 'Chrome only exposed the system default output. Connect the other device, then click Add device again.');
+      return null;
+    } catch (error) {
+      onNotify(error instanceof Error
+        ? `Could not list audio outputs: ${error.message}`
+        : 'Could not list audio outputs. Check microphone permission in Chrome site settings, then retry.');
+      return null;
+    }
+  }, [onNotify]);
 
   const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
@@ -1843,6 +2073,10 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
           onToggleLoopRegion={() => onToggleLoopRegion('bgm')}
           onClearLoopRegion={() => onClearLoopRegion('bgm')}
           trackLoop={settings.bgmLoop}
+          audioOutputs={audioOutputs}
+          onChooseAudioOutput={handleChooseAudioOutput}
+          onSetDeckAudioOutput={onSetDeckAudioOutput}
+          onTestDeckAudioOutput={onTestDeckAudioOutput}
           onToggleTrackLoop={() => onUpdateSettings({ bgmLoop: !settings.bgmLoop })}
           onRateChange={(r) => onUpdateSettings({ bgmRate: r })}
           onSyncBpm={() => handleSync('bgm')}
@@ -2269,6 +2503,10 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
           onToggleLoopRegion={() => onToggleLoopRegion('dialogue')}
           onClearLoopRegion={() => onClearLoopRegion('dialogue')}
           trackLoop={settings.dialogueLoop}
+          audioOutputs={audioOutputs}
+          onChooseAudioOutput={handleChooseAudioOutput}
+          onSetDeckAudioOutput={onSetDeckAudioOutput}
+          onTestDeckAudioOutput={onTestDeckAudioOutput}
           onToggleTrackLoop={() => onUpdateSettings({ dialogueLoop: !settings.dialogueLoop })}
           onRateChange={(r) => onUpdateSettings({ dialogueRate: r })}
           onSyncBpm={() => handleSync('dialogue')}
@@ -2713,13 +2951,8 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                     />
                   </label>
                   <div className="border-t border-white/10 pt-2.5">
-                    <span className="block font-mono text-[9px] font-bold tracking-wider text-white/45">
-                      OUTPUT DEVICE
-                    </span>
-                    <p className="mt-1 font-mono text-[11px] text-white/75">
-                      {audioOutputs.length > 0 && audioOutputs[0].label
-                        ? audioOutputs[0].label
-                        : 'System Default Audio Output'}
+                    <p className="text-[10px] leading-relaxed text-white/50">
+                      Audio outputs are selected independently on Deck A and Deck B.
                     </p>
                     {storageEstimate && (
                       <p className="mt-1.5 font-mono text-[10px] tabular-nums text-white/45">

@@ -798,6 +798,8 @@ export default function App() {
         onMergeDuplicates={handleOpenDuplicateManager}
         onAutoSort={handleAutoSortLibrary}
         onNotify={(msg) => showToast(msg)}
+        onSetDeckAudioOutput={engine.setDeckAudioOutput}
+        onTestDeckAudioOutput={engine.testDeckAudioOutput}
       />
 
       {showDuplicates && (

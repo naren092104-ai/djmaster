@@ -15,6 +15,7 @@ import { transcodeToBrowserAudio } from '../utils/browserAudioDecoder';
 
 const SETTINGS_KEY = 'tamil_sound_box_settings_v3';
 const LOADED_DECKS_KEY = 'dj_master_loaded_decks_v1';
+const DECK_OUTPUTS_KEY = 'dj_master_deck_outputs_v1';
 
 export const DEFAULT_EQ: DeckEqSettings = {
   low: 0,
@@ -86,6 +87,18 @@ function clamp(v: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function loadDeckOutputIds(): Record<AudioChannel, string> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DECK_OUTPUTS_KEY) ?? '{}') as Partial<Record<AudioChannel, string>>;
+    return {
+      bgm: typeof saved.bgm === 'string' ? saved.bgm : '',
+      dialogue: typeof saved.dialogue === 'string' ? saved.dialogue : '',
+    };
+  } catch {
+    return { bgm: '', dialogue: '' };
+  }
+}
+
 function makeEmptyChannel(volume: number, loop = false): ChannelPlaybackState {
   return {
     trackId: null,
@@ -108,6 +121,7 @@ interface DeckAudioGraph {
   echoSend: GainNode;
   reverbSend: GainNode;
   gain: GainNode;
+  outputGain: GainNode;
   analyser: AnalyserNode;
   data: Uint8Array<ArrayBuffer>;
   vocalSplitter: ChannelSplitterNode;
@@ -124,6 +138,10 @@ interface MasterAudioGraph {
   ctx: AudioContext;
   bgm: DeckAudioGraph;
   dialogue: DeckAudioGraph;
+  bgmOutput: MediaStreamAudioDestinationNode;
+  dialogueOutput: MediaStreamAudioDestinationNode;
+  bgmOutputSink: HTMLAudioElement;
+  dialogueOutputSink: HTMLAudioElement;
   masterGain: GainNode;
   masterAnalyser: AnalyserNode;
   masterData: Uint8Array<ArrayBuffer>;
@@ -145,7 +163,8 @@ function createReverbImpulse(ctx: AudioContext, seconds = 1.9, decay = 2.6): Aud
 function createDeckGraph(
   ctx: AudioContext,
   el: HTMLAudioElement,
-  destination: AudioNode
+  destination: AudioNode,
+  outputGain: GainNode
 ): DeckAudioGraph {
   const source = ctx.createMediaElementSource(el);
   const trim = ctx.createGain();
@@ -231,6 +250,7 @@ function createDeckGraph(
   vocalMerger.connect(gain);
   gain.connect(analyser);
   analyser.connect(destination);
+  analyser.connect(outputGain);
 
   // Echo/reverb process the final mid-side output.
   vocalMerger.connect(echoSend);
@@ -255,6 +275,7 @@ function createDeckGraph(
     echoSend,
     reverbSend,
     gain,
+    outputGain,
     analyser,
     data,
     vocalSplitter,
@@ -387,6 +408,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   const previewTrackIdRef = useRef<string | null>(null);
   const decksRestoredRef = useRef(false);
   const graphRef = useRef<MasterAudioGraph | null>(null);
+  const outputDeviceIdsRef = useRef<Record<AudioChannel, string>>(loadDeckOutputIds());
   const urlCacheRef = useRef<Map<string, string>>(new Map());
   const tracksRef = useRef<SoundTrack[]>(tracks);
   const settingsRef = useRef<SoundSettings>(settings);
@@ -396,6 +418,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   const hotCuesRef = useRef(hotCues);
   const loopRegionsRef = useRef(loopRegions);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const outputDeviceIdRef = useRef('');
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const fadeRafRef = useRef<number | null>(null);
@@ -450,9 +473,6 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
 
   const ensureAudioGraph = useCallback((): MasterAudioGraph | null => {
     if (graphRef.current) {
-      if (graphRef.current.ctx.state === 'suspended') {
-        void resumeSharedAudioContext();
-      }
       return graphRef.current;
     }
 
@@ -464,10 +484,6 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     if (!ctx) return null;
 
     try {
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-
       const masterGain = ctx.createGain();
       masterGain.gain.value = 1;
 
@@ -477,7 +493,20 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const masterData = new Uint8Array(new ArrayBuffer(masterAnalyser.frequencyBinCount));
 
       masterGain.connect(masterAnalyser);
-      masterAnalyser.connect(ctx.destination);
+
+      const bgmOutput = ctx.createMediaStreamDestination();
+      const dialogueOutput = ctx.createMediaStreamDestination();
+      const bgmOutputGain = ctx.createGain();
+      const dialogueOutputGain = ctx.createGain();
+      bgmOutputGain.connect(bgmOutput);
+      dialogueOutputGain.connect(dialogueOutput);
+
+      const bgmOutputSink = new Audio();
+      bgmOutputSink.srcObject = bgmOutput.stream;
+      bgmOutputSink.volume = 1;
+      const dialogueOutputSink = new Audio();
+      dialogueOutputSink.srcObject = dialogueOutput.stream;
+      dialogueOutputSink.volume = 1;
 
       let recordDest: MediaStreamAudioDestinationNode | null = null;
       if (typeof ctx.createMediaStreamDestination === 'function') {
@@ -485,8 +514,18 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         masterGain.connect(recordDest);
       }
 
-      const bgm = createDeckGraph(ctx, bgmEl, masterGain);
-      const dialogue = createDeckGraph(ctx, dlgEl, masterGain);
+      const bgm = createDeckGraph(ctx, bgmEl, masterGain, bgmOutputGain);
+      const dialogue = createDeckGraph(ctx, dlgEl, masterGain, dialogueOutputGain);
+
+      const savedOutputIds = outputDeviceIdsRef.current;
+      const bgmSinkWithId = bgmOutputSink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+      const dialogueSinkWithId = dialogueOutputSink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+      if (savedOutputIds.bgm && bgmSinkWithId.setSinkId) {
+        void bgmSinkWithId.setSinkId(savedOutputIds.bgm).catch(() => {});
+      }
+      if (savedOutputIds.dialogue && dialogueSinkWithId.setSinkId) {
+        void dialogueSinkWithId.setSinkId(savedOutputIds.dialogue).catch(() => {});
+      }
 
       // Once routed through Web Audio, keep HTMLAudioElement volumes at 1.0
       bgmEl.volume = 1;
@@ -496,6 +535,10 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         ctx,
         bgm,
         dialogue,
+        bgmOutput,
+        dialogueOutput,
+        bgmOutputSink,
+        dialogueOutputSink,
         masterGain,
         masterAnalyser,
         masterData,
@@ -506,6 +549,63 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       return null;
     }
   }, []);
+
+  const setDeckAudioOutput = useCallback(async (channel: AudioChannel, deviceId: string) => {
+    const graph = ensureAudioGraph();
+    if (!graph) throw new Error('Audio output is not ready yet. Try again after interacting with the app.');
+    const sink = channel === 'bgm' ? graph.bgmOutputSink : graph.dialogueOutputSink;
+    const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+    if (!sinkWithId.setSinkId) {
+      throw new Error('Per-deck output selection is not supported in this browser.');
+    }
+    await sinkWithId.setSinkId(deviceId);
+    outputDeviceIdsRef.current = { ...outputDeviceIdsRef.current, [channel]: deviceId };
+    try {
+      localStorage.setItem(DECK_OUTPUTS_KEY, JSON.stringify(outputDeviceIdsRef.current));
+    } catch {
+      // Keep the selected output for this session if storage is unavailable.
+    }
+  }, [ensureAudioGraph]);
+
+  const testDeckAudioOutput = useCallback(async (channel: AudioChannel, deviceId: string) => {
+    const graph = ensureAudioGraph();
+    if (!graph) throw new Error('Audio output is not ready yet. Try again after interacting with the app.');
+    const ctx = graph.ctx;
+    const sink = channel === 'bgm' ? graph.bgmOutputSink : graph.dialogueOutputSink;
+    const output = channel === 'bgm' ? graph.bgmOutput : graph.dialogueOutput;
+    const sinkWithId = sink as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
+    if (!sinkWithId.setSinkId) {
+      throw new Error('Per-deck output testing is not supported in this browser.');
+    }
+
+    const previousDeviceId = outputDeviceIdsRef.current[channel];
+    await ctx.resume();
+    try {
+      await sinkWithId.setSinkId(deviceId);
+      await sink.play();
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const startAt = ctx.currentTime;
+      oscillator.frequency.value = 440;
+      gain.gain.setValueAtTime(0, startAt);
+      gain.gain.linearRampToValueAtTime(0.12, startAt + 0.04);
+      gain.gain.setValueAtTime(0.12, startAt + 0.42);
+      gain.gain.linearRampToValueAtTime(0, startAt + 0.5);
+      oscillator.connect(gain);
+      gain.connect(output);
+      oscillator.start(startAt);
+      oscillator.stop(startAt + 0.52);
+      await new Promise<void>((resolve) => {
+        oscillator.addEventListener('ended', () => {
+          oscillator.disconnect();
+          gain.disconnect();
+          resolve();
+        }, { once: true });
+      });
+    } finally {
+      await sinkWithId.setSinkId(previousDeviceId);
+    }
+  }, [ensureAudioGraph]);
 
   const applyMixParams = useCallback(() => {
     const s = settingsRef.current;
@@ -538,6 +638,8 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       graph.masterGain.gain.setTargetAtTime(masterEffective, now, 0.018);
       graph.bgm.gain.gain.setTargetAtTime(bgmEffective, now, 0.018);
       graph.dialogue.gain.gain.setTargetAtTime(dlgEffective, now, 0.018);
+      graph.bgm.outputGain.gain.setTargetAtTime(masterEffective, now, 0.018);
+      graph.dialogue.outputGain.gain.setTargetAtTime(masterEffective, now, 0.018);
       applyEqToGraph(graph.bgm, s.bgmEq ?? DEFAULT_EQ, s.bgmFx ?? DEFAULT_FX, s.bgmVocalKill, now);
       applyEqToGraph(
         graph.dialogue,
@@ -885,7 +987,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
         return;
       }
 
-      ensureAudioGraph();
+      if (autoPlay) ensureAudioGraph();
       const url = await resolveBlobUrl(track);
       if (!url) {
         onError?.(`Audio file for "${track.name}" is missing from local storage.`);
@@ -1404,7 +1506,7 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       const graph = ensureAudioGraph();
       if (!graph) return;
 
-      void triggerDjFx(id, s.masterVolume, graph.ctx, graph.recordDest ?? graph.masterGain);
+      void triggerDjFx(id, s.masterVolume, graph.ctx, graph.recordDest ?? graph.bgm.outputGain);
     },
     [ensureAudioGraph]
   );
@@ -1468,7 +1570,11 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     let unlocked = false;
     const unlockAudio = () => {
       void resumeSharedAudioContext();
-      ensureAudioGraph();
+      const graph = ensureAudioGraph();
+      if (graph) {
+        void graph.bgmOutputSink.play().catch(() => {});
+        void graph.dialogueOutputSink.play().catch(() => {});
+      }
 
       if (unlocked) return;
       unlocked = true;
@@ -1559,6 +1665,8 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     playRandomFromList,
     evictTrack,
     updateSettings,
+    setDeckAudioOutput,
+    testDeckAudioOutput,
     playDjFx,
     updateDeckEq: toggleDeckEq,
   };
