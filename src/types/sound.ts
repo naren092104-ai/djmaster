@@ -106,6 +106,8 @@ export interface SoundSettings {
   dialogueVolume: number;
   bgmLoop: boolean;
   dialogueLoop: boolean;
+  autoPlayBgmOnLoad: boolean;
+  autoPlayDialogueOnLoad: boolean;
   duckBgmOnDialogue: boolean;
   soloMode: boolean;
   crossfader: number; // -1 = full Deck A, 0 = center, +1 = full Deck B

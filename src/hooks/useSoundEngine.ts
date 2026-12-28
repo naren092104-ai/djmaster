@@ -49,6 +49,8 @@ const DEFAULT_SETTINGS: SoundSettings = {
   dialogueVolume: 1.0,
   bgmLoop: false,
   dialogueLoop: false,
+  autoPlayBgmOnLoad: false,
+  autoPlayDialogueOnLoad: false,
   duckBgmOnDialogue: false,
   soloMode: false,
   crossfader: 0,
@@ -408,6 +410,11 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
   const previewTrackIdRef = useRef<string | null>(null);
   const decksRestoredRef = useRef(false);
   const graphRef = useRef<MasterAudioGraph | null>(null);
+  const loadTrackToDeckRef = useRef<((
+    channel: AudioChannel,
+    track: SoundTrack,
+    options?: { autoPlay?: boolean; toggleIfPlaying?: boolean; restartIfPaused?: boolean }
+  ) => Promise<void>) | null>(null);
   const outputDeviceIdsRef = useRef<Record<AudioChannel, string>>(loadDeckOutputIds());
   const urlCacheRef = useRef<Map<string, string>>(new Map());
   const tracksRef = useRef<SoundTrack[]>(tracks);
@@ -755,7 +762,21 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
       };
 
       el.onended = () => {
-        // Keep the loaded track intact and visibly parked at the end unless Loop is enabled
+        const trackId = (channel === 'bgm' ? bgmStateRef.current : dialogueStateRef.current).trackId;
+        const autoAdvance = channel === 'bgm'
+          ? settingsRef.current.autoPlayBgmOnLoad
+          : settingsRef.current.autoPlayDialogueOnLoad;
+        if (autoAdvance && trackId) {
+          const playlist = tracksRef.current;
+          const currentIndex = playlist.findIndex((track) => track.id === trackId);
+          const nextTrack = currentIndex >= 0 ? playlist[currentIndex + 1] : undefined;
+          if (nextTrack && loadTrackToDeckRef.current) {
+            void loadTrackToDeckRef.current(channel, nextTrack, { autoPlay: true });
+            return;
+          }
+        }
+
+        // Keep the loaded track intact and visibly parked at the end unless auto-advance is enabled.
         setState((prev) => ({
           ...prev,
           status: 'idle',
@@ -1132,6 +1153,8 @@ export function useSoundEngine({ tracks, onTrackPlayed, onError }: UseSoundEngin
     },
     [applyMixParams, ensureAudioGraph, onError, onTrackPlayed, recoverUnsupportedAudio, resolveBlobUrl, stopChannel]
   );
+
+  loadTrackToDeckRef.current = loadTrackToDeck;
 
   const togglePreviewTrack = useCallback(
     async (track: SoundTrack) => {

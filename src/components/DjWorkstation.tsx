@@ -467,6 +467,8 @@ interface DeckPanelProps {
   hotCues: Array<number | null>;
   loopRegion: DeckLoopRegion;
   trackLoop: boolean;
+  autoPlayOnLoad: boolean;
+  onToggleAutoPlayOnLoad: () => void;
   audioOutputs: MediaDeviceInfo[];
   onChooseAudioOutput: () => Promise<MediaDeviceInfo | null>;
   onSetDeckAudioOutput: (channel: AudioChannel, deviceId: string) => Promise<void>;
@@ -505,6 +507,8 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
   hotCues,
   loopRegion,
   trackLoop,
+  autoPlayOnLoad,
+  onToggleAutoPlayOnLoad,
   audioOutputs,
   onChooseAudioOutput,
   onSetDeckAudioOutput,
@@ -672,6 +676,21 @@ const JogDeckPanel: React.FC<DeckPanelProps> = ({
           >
             <Repeat className="h-2.5 w-2.5" />
             <span>{trackLoop ? 'LOOP' : 'ONCE'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleAutoPlayOnLoad}
+            aria-pressed={autoPlayOnLoad}
+            title={autoPlayOnLoad
+              ? 'Auto-play loaded tracks and start the next library track when playback ends'
+              : 'Load tracks paused; no next-track auto-play'}
+            className={`h-6 border px-1.5 font-mono text-[8px] font-bold transition ${
+              autoPlayOnLoad
+                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                : 'border-white/12 bg-white/[0.03] text-white/45 hover:border-white/30 hover:text-white'
+            }`}
+          >
+            AUTO {autoPlayOnLoad ? 'ON' : 'OFF'}
           </button>
           <button
             type="button"
@@ -1489,11 +1508,11 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
     (ch: AudioChannel, trackId: string) => {
       const found = tracks.find((t) => t.id === trackId);
       if (found) {
-        onLoadTrack(ch, found, false);
+        onLoadTrack(ch, found, ch === 'bgm' ? settings.autoPlayBgmOnLoad : settings.autoPlayDialogueOnLoad);
         onNotify(`Loaded "${found.name}" to ${ch === 'bgm' ? 'Deck A' : 'Deck B'}.`);
       }
     },
-    [onLoadTrack, onNotify, tracks]
+    [onLoadTrack, onNotify, settings.autoPlayBgmOnLoad, settings.autoPlayDialogueOnLoad, tracks]
   );
 
   const handleSync = useCallback(
@@ -1863,7 +1882,11 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                     draggable
                     onDragStart={(e) => setDraggedTrackId(e.dataTransfer, t.id)}
                     onDoubleClick={() => {
-                      onLoadTrack(t.channel, t, false);
+                      onLoadTrack(
+                        t.channel,
+                        t,
+                        t.channel === 'bgm' ? settings.autoPlayBgmOnLoad : settings.autoPlayDialogueOnLoad
+                      );
                       onNotify(`Loaded "${t.name}" to ${t.channel === 'bgm' ? 'Deck A' : 'Deck B'}.`);
                     }}
                     className={`group transition-colors ${
@@ -1978,7 +2001,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onLoadTrack('bgm', t, false);
+                            onLoadTrack('bgm', t, settings.autoPlayBgmOnLoad);
                             onNotify(`Loaded "${t.name}" to Deck A.`);
                           }}
                           className={`h-5 w-6 border font-mono text-[9px] font-bold transition ${
@@ -1992,7 +2015,7 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onLoadTrack('dialogue', t, false);
+                            onLoadTrack('dialogue', t, settings.autoPlayDialogueOnLoad);
                             onNotify(`Loaded "${t.name}" to Deck B.`);
                           }}
                           className={`h-5 w-6 border font-mono text-[9px] font-bold transition ${
@@ -2073,6 +2096,10 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
           onToggleLoopRegion={() => onToggleLoopRegion('bgm')}
           onClearLoopRegion={() => onClearLoopRegion('bgm')}
           trackLoop={settings.bgmLoop}
+          autoPlayOnLoad={settings.autoPlayBgmOnLoad}
+          onToggleAutoPlayOnLoad={() =>
+            onUpdateSettings({ autoPlayBgmOnLoad: !settings.autoPlayBgmOnLoad })
+          }
           audioOutputs={audioOutputs}
           onChooseAudioOutput={handleChooseAudioOutput}
           onSetDeckAudioOutput={onSetDeckAudioOutput}
@@ -2503,6 +2530,10 @@ export const DjWorkstation: React.FC<DjWorkstationProps> = ({
           onToggleLoopRegion={() => onToggleLoopRegion('dialogue')}
           onClearLoopRegion={() => onClearLoopRegion('dialogue')}
           trackLoop={settings.dialogueLoop}
+          autoPlayOnLoad={settings.autoPlayDialogueOnLoad}
+          onToggleAutoPlayOnLoad={() =>
+            onUpdateSettings({ autoPlayDialogueOnLoad: !settings.autoPlayDialogueOnLoad })
+          }
           audioOutputs={audioOutputs}
           onChooseAudioOutput={handleChooseAudioOutput}
           onSetDeckAudioOutput={onSetDeckAudioOutput}

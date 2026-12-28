@@ -624,7 +624,11 @@ export default function App() {
           setNewlyImportedIds((prev) => [...prev, ...addedTracks.map((t) => t.id)]);
           refreshStorage();
         }
-        await engine.loadTrackToDeck(channel, targetTrack, { autoPlay: false });
+        await engine.loadTrackToDeck(channel, targetTrack, {
+          autoPlay: channel === 'bgm'
+            ? engine.settings.autoPlayBgmOnLoad
+            : engine.settings.autoPlayDialogueOnLoad,
+        });
         const deckLabel = channel === 'bgm' ? 'Deck A' : 'Deck B';
         if (firstMatch) {
           showToast(

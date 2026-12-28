@@ -317,7 +317,11 @@ export const DjMixerView: React.FC<DjMixerViewProps> = ({
           const trackId = getDraggedTrackId(e.dataTransfer);
           if (trackId) {
             const dragged = tracks.find((t) => t.id === trackId);
-            if (dragged) onLoadTrack(channel, dragged, false);
+            if (dragged) onLoadTrack(
+              channel,
+              dragged,
+              channel === 'bgm' ? settings.autoPlayBgmOnLoad : settings.autoPlayDialogueOnLoad
+            );
             return;
           }
           const files = await extractFilesFromDataTransfer(e.dataTransfer);
@@ -693,7 +697,11 @@ export const DjMixerView: React.FC<DjMixerViewProps> = ({
     const trackId = getDraggedTrackId(e.dataTransfer);
     if (trackId) {
       const dragged = tracks.find((t) => t.id === trackId);
-      if (dragged) onLoadTrack(channel, dragged, false);
+      if (dragged) onLoadTrack(
+        channel,
+        dragged,
+        channel === 'bgm' ? settings.autoPlayBgmOnLoad : settings.autoPlayDialogueOnLoad
+      );
       return;
     }
     const files = await extractFilesFromDataTransfer(e.dataTransfer);
@@ -1156,14 +1164,14 @@ export const DjMixerView: React.FC<DjMixerViewProps> = ({
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => onLoadTrack('bgm', track, false)}
+                    onClick={() => onLoadTrack('bgm', track, settings.autoPlayBgmOnLoad)}
                     className="rounded-md border border-amber-400/30 bg-amber-500/12 px-2 py-1 font-mono text-[10px] font-bold text-amber-300 hover:bg-amber-500 hover:text-[#0B0D12]"
                   >
                     A
                   </button>
                   <button
                     type="button"
-                    onClick={() => onLoadTrack('dialogue', track, false)}
+                    onClick={() => onLoadTrack('dialogue', track, settings.autoPlayDialogueOnLoad)}
                     className="rounded-md border border-cyan-400/30 bg-cyan-400/12 px-2 py-1 font-mono text-[10px] font-bold text-cyan-300 hover:bg-cyan-400 hover:text-[#0B0D12]"
                   >
                     B
@@ -1271,7 +1279,11 @@ export const DjMixerView: React.FC<DjMixerViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onLoadTrack(pickerDeck, track, false);
+                          onLoadTrack(
+                            pickerDeck,
+                            track,
+                            pickerDeck === 'bgm' ? settings.autoPlayBgmOnLoad : settings.autoPlayDialogueOnLoad
+                          );
                           setPickerDeck(null);
                         }}
                         className="rounded-lg border border-white/12 bg-white/6 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
